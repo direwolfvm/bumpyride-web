@@ -318,11 +318,11 @@ export default async function ScorePage() {
           <li>
             <strong className="text-text">25 points per report</strong> —
             Close calls and logged events, including your own custom
-            ones. A report scores when you were moving, it is your first
-            report within 20 ft on that ride, and the ride has not used
-            up its allowance of 2 reports per km. Every report is still
-            saved and shown; these rules only decide which ones earn
-            points.
+            ones. A report scores when it is your first report within 20
+            ft on that ride, the ride has not used up its allowance of 2
+            reports per km, and — for everything except close calls —
+            you were moving. Every report is still saved and shown;
+            these rules only decide which ones earn points.
           </li>
           <li>
             Only your <strong>mounted-mode</strong> rides count, matching

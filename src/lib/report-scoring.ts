@@ -9,7 +9,10 @@ import { CELL_LAT_DEG, CELL_LON_DEG } from '@/lib/bump-grid';
 //
 //   1. MOVING      the nearest GPS fix to the tap was doing at least
 //                  REPORT_MIN_SPEED_MPS. Standing at a corner tapping
-//                  earns nothing.
+//                  earns nothing. CLOSE CALLS ARE EXEMPT: a driver
+//                  cutting you off at a red light is a real close call,
+//                  and rules 2 and 3 already stop them being farmed
+//                  (one per 20 ft, at most 2 per km ridden).
 //   2. NEW CELL    it is the first report in its 20 ft cell on this
 //                  ride. Five taps on one pothole are one report.
 //   3. ALLOWANCE   the ride has an allowance of REPORTS_PER_KM per km
@@ -19,7 +22,8 @@ import { CELL_LAT_DEG, CELL_LON_DEG } from '@/lib/bump-grid';
 //                  custom kinds can score like built-in ones.
 //
 // Replayed against a real 358-ride corpus (649 taps), these rules
-// score 644 (99.2%); all 5 that missed were tapped at under 1 m/s.
+// score 647. The 2 that miss are Video Sync markers (a custom kind the
+// clip tool uses) tapped while standing still.
 //
 // These rules decide only what SCORES. Every report is stored and
 // shown exactly as before.
@@ -55,7 +59,8 @@ const QUALIFYING_REPORTS = `
            floor(t.longitude / ${CELL_LON_DEG}::float8)::int AS ix,
            floor(t.latitude  / ${CELL_LAT_DEG}::float8)::int AS iy
       FROM taps t
-     WHERE (SELECT rp.speed FROM ride_points rp
+     WHERE t.source = 'close-call'
+        OR (SELECT rp.speed FROM ride_points rp
              WHERE rp.ride_uuid = t.ride_uuid
              ORDER BY abs(EXTRACT(EPOCH FROM (rp.timestamp - t.timestamp))), rp.idx
              LIMIT 1) >= ${REPORT_MIN_SPEED_MPS}

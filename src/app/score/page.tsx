@@ -318,11 +318,11 @@ export default async function ScorePage() {
           <li>
             <strong className="text-text">25 points per report</strong> —
             Close calls and logged events, including your own custom
-            ones. A report scores when you were moving, it is your first
-            report within 20 ft on that ride, and the ride has not used
-            up its allowance of 2 reports per km. Every report is still
-            saved and shown; these rules only decide which ones earn
-            points.
+            ones. A report scores when it is your first report within 20
+            ft on that ride, the ride has not used up its allowance of 2
+            reports per km, and — for everything except close calls —
+            you were moving. Every report is still saved and shown;
+            these rules only decide which ones earn points.
           </li>
           <li>
             Only your <strong>mounted-mode</strong> rides count, matching
@@ -336,6 +336,14 @@ export default async function ScorePage() {
             lifetime milestones. They add to your total and count toward
             your level; for a typical rider they land around 10% of the
             overall score.
+          </li>
+          <li>
+            <strong className="text-text">Weather achievements</strong> —
+            for riding in the cold, the heat, and the wind. They need
+            rides recorded with an app version that saves the weather.
+            They reward distance ridden in a range of conditions, never
+            how extreme it was: nothing counts above 100 °F feels-like,
+            or in rain, snow, ice or storms.
           </li>
           <li>
             Turning public sharing off resets your score to zero —

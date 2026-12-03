@@ -16,6 +16,11 @@ import {
 } from '@/lib/achievements';
 import { clearRideReports, scoreRideReports } from '@/lib/report-scoring';
 import { recomputeRideScore } from '@/lib/scoring';
+import {
+  computeRideWeatherStats,
+  galeForceMph,
+  type RideWeatherStats,
+} from '@/lib/weather';
 
 // Shared ride-ingest pipeline. POST /api/sync/ride (iOS uploads) and
 // POST /api/me/rides/[ride]/edit (web trim/split) both funnel through
@@ -454,6 +459,98 @@ export async function applyRideUpload(
     );
   }
 
+  // Weather readings (WEATHER_IOS_HANDOFF.md). Same three states as
+  // the event arrays. Omitted / null is what every app that predates
+  // the feature sends, including on re-uploads of rides a newer app
+  // recorded, so it must leave stored readings untouched.
+  if (payload.weatherSamples !== undefined && payload.weatherSamples !== null) {
+    await client.query('DELETE FROM ride_weather_samples WHERE ride_uuid = $1', [
+      payload.id,
+    ]);
+    const ws = payload.weatherSamples;
+    if (ws.length > 0) {
+      await client.query(
+        `INSERT INTO ride_weather_samples (
+           ride_uuid, idx, timestamp, temperature_c, apparent_temperature_c,
+           wind_speed_mps, wind_direction_deg, wind_gust_mps, condition
+         )
+         SELECT $1, (s.n - 1)::int, s.ts, s.t, s.at, s.wsp, s.wd, s.wg, s.cond
+           FROM unnest($2::timestamptz[], $3::float8[], $4::float8[],
+                       $5::float8[], $6::float8[], $7::float8[], $8::text[])
+                WITH ORDINALITY AS s(ts, t, at, wsp, wd, wg, cond, n)`,
+        [
+          payload.id,
+          ws.map((w) => w.timestamp),
+          ws.map((w) => w.temperatureC),
+          ws.map((w) => w.apparentTemperatureC),
+          ws.map((w) => w.windSpeedMps),
+          ws.map((w) => w.windDirectionDeg),
+          ws.map((w) => w.windGustMps ?? null),
+          ws.map((w) => w.condition),
+        ],
+      );
+    }
+    await client.query(
+      'UPDATE rides SET weather_samples_supported = TRUE WHERE ride_uuid = $1',
+      [payload.id],
+    );
+  }
+
+  // Weather stats, from the readings now stored and this upload's
+  // points. Recomputed on every upload so a trim (on any app version)
+  // re-measures against the readings the ride already has.
+  let weatherStats: RideWeatherStats | null = null;
+  {
+    const stored = await client.query<{
+      timestamp: Date;
+      apparent_temperature_c: number;
+      wind_speed_mps: number;
+      wind_direction_deg: number;
+      condition: string;
+    }>(
+      `SELECT timestamp, apparent_temperature_c, wind_speed_mps,
+              wind_direction_deg, condition
+         FROM ride_weather_samples WHERE ride_uuid = $1`,
+      [payload.id],
+    );
+    weatherStats = computeRideWeatherStats(
+      payload.points,
+      stored.rows.map((r) => ({
+        timestamp: r.timestamp,
+        apparentTemperatureC: r.apparent_temperature_c,
+        windSpeedMps: r.wind_speed_mps,
+        windDirectionDeg: r.wind_direction_deg,
+        condition: r.condition,
+      })),
+    );
+    if (weatherStats) {
+      await client.query(
+        `INSERT INTO ride_weather_stats
+           (ride_uuid, cold_m, heat_m, head6_m, head8_m, head10_m, tail8_m, covered_m, computed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+         ON CONFLICT (ride_uuid) DO UPDATE SET
+           cold_m = EXCLUDED.cold_m, heat_m = EXCLUDED.heat_m,
+           head6_m = EXCLUDED.head6_m, head8_m = EXCLUDED.head8_m,
+           head10_m = EXCLUDED.head10_m, tail8_m = EXCLUDED.tail8_m,
+           covered_m = EXCLUDED.covered_m, computed_at = EXCLUDED.computed_at`,
+        [
+          payload.id,
+          weatherStats.coldM,
+          weatherStats.heatM,
+          weatherStats.head6M,
+          weatherStats.head8M,
+          weatherStats.head10M,
+          weatherStats.tail8M,
+          weatherStats.coveredM,
+        ],
+      );
+    } else {
+      await client.query('DELETE FROM ride_weather_stats WHERE ride_uuid = $1', [
+        payload.id,
+      ]);
+    }
+  }
+
   // Apply bump_cells deltas. The map was built above from the
   // (wasInPublic, willBeInPublic) cases:
   //   was=T, will=T → net (new - old)         (re-sync, still eligible)
@@ -644,6 +741,7 @@ export async function applyRideUpload(
         avgBump: avgBumpiness,
         closeCalls: Number(counts.rows[0]?.close_calls ?? 0),
         blockedLanes: Number(counts.rows[0]?.blocked_lanes ?? 0),
+        galeForceMph: galeForceMph(weatherStats),
       };
     }
     const rideAwards = await awardRideAchievements(

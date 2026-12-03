@@ -7,6 +7,7 @@ import {
   brakeEvents,
   closeCallEvents,
   otherEvents,
+  reportScoreEvents,
   ridePoints,
   rides,
   scoreEvents,
@@ -54,6 +55,7 @@ export default async function RideDetailPage({
     closeCallRows,
     otherEventRows,
     scoreAgg,
+    reportAgg,
     prevRide,
     nextRide,
   ] = await Promise.all([
@@ -106,10 +108,12 @@ export default async function RideDetailPage({
     db
       .select({
         total: sql<number>`COALESCE(SUM(${scoreEvents.points}), 0)::int`,
-        firstEver: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.points} = 10)::int`,
-        firstForYou: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.points} = 5)::int`,
-        staleRefresh: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.points} = 3)::int`,
-        repeat: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.points} = 1)::int`,
+        firstEver: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'first_ever')::int`,
+        firstForYou: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'first_for_you')::int`,
+        staleRefresh: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'refreshed')::int`,
+        homeTurf3: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'home_turf_3')::int`,
+        homeTurf2: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'home_turf_2')::int`,
+        repeat: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'repeat')::int`,
       })
       .from(scoreEvents)
       // Withdrawn rows (sharing turned off) count for nothing.
@@ -117,6 +121,18 @@ export default async function RideDetailPage({
         and(
           eq(scoreEvents.rideUuid, rideUuid),
           isNull(scoreEvents.withdrawnAt),
+        ),
+      ),
+    db
+      .select({
+        points: sql<number>`COALESCE(SUM(${reportScoreEvents.points}), 0)::int`,
+        count: sql<number>`COUNT(*)::int`,
+      })
+      .from(reportScoreEvents)
+      .where(
+        and(
+          eq(reportScoreEvents.rideUuid, rideUuid),
+          isNull(reportScoreEvents.withdrawnAt),
         ),
       ),
     // Newer ride (previous in the rides list = closer to "now").
@@ -154,12 +170,16 @@ export default async function RideDetailPage({
   ]);
   const prev = prevRide[0];
   const next = nextRide[0];
-  const ridePointsEarned = Number(scoreAgg[0]?.total ?? 0);
+  const reportPointsEarned = Number(reportAgg[0]?.points ?? 0);
+  const ridePointsEarned = Number(scoreAgg[0]?.total ?? 0) + reportPointsEarned;
   const rideScoreBreakdown = {
     firstEver: Number(scoreAgg[0]?.firstEver ?? 0),
     firstForYou: Number(scoreAgg[0]?.firstForYou ?? 0),
     staleRefresh: Number(scoreAgg[0]?.staleRefresh ?? 0),
+    homeTurf3: Number(scoreAgg[0]?.homeTurf3 ?? 0),
+    homeTurf2: Number(scoreAgg[0]?.homeTurf2 ?? 0),
     repeat: Number(scoreAgg[0]?.repeat ?? 0),
+    reports: Number(reportAgg[0]?.count ?? 0),
   };
 
   const startMs = ride.startedAt.getTime();
@@ -276,7 +296,13 @@ export default async function RideDetailPage({
         <Stat
           label="Points earned"
           value={ridePointsEarned > 0 ? `+${ridePointsEarned.toLocaleString()}` : '—'}
-          hint={ridePointsEarned === 0 ? 'sharing off' : 'cell discovery'}
+          hint={
+            ridePointsEarned === 0
+              ? 'sharing off'
+              : reportPointsEarned > 0
+                ? 'cells + reports'
+                : 'cells'
+          }
           details={
             ridePointsEarned > 0 ? (
               <ScoreBreakdown breakdown={rideScoreBreakdown} />
@@ -458,7 +484,8 @@ function Stat({
 // under the "Points earned" Stat. No client JS — the browser owns
 // the toggle. Closed by default to keep the stat grid compact;
 // clicking the ⓘ summary expands to show how the ride's points split
-// across the three tiers.
+// across the tiers. Rows with nothing in them are left out, except the
+// four original tiers, so a ride's breakdown keeps a familiar shape.
 function ScoreBreakdown({
   breakdown,
 }: {
@@ -466,7 +493,10 @@ function ScoreBreakdown({
     firstEver: number;
     firstForYou: number;
     staleRefresh: number;
+    homeTurf3: number;
+    homeTurf2: number;
     repeat: number;
+    reports: number;
   };
 }) {
   const items = [
@@ -475,26 +505,51 @@ function ScoreBreakdown({
       hint: 'first rider ever to reach these',
       count: breakdown.firstEver,
       per: 10,
+      always: true,
     },
     {
       label: 'New to me',
       hint: 'someone else had them, you joined',
       count: breakdown.firstForYou,
       per: 5,
+      always: true,
     },
     {
       label: 'Refreshed',
       hint: 'cell data was 10+ days stale',
       count: breakdown.staleRefresh,
       per: 3,
+      always: true,
+    },
+    {
+      label: 'Home turf',
+      hint: 'cells you have ridden on 50+ days',
+      count: breakdown.homeTurf3,
+      per: 3,
+      always: false,
+    },
+    {
+      label: 'Home turf',
+      hint: 'cells you have ridden on 25+ days',
+      count: breakdown.homeTurf2,
+      per: 2,
+      always: false,
     },
     {
       label: 'Recent revisits',
       hint: 'cells you mapped recently',
       count: breakdown.repeat,
       per: 1,
+      always: true,
     },
-  ];
+    {
+      label: 'Reports',
+      hint: 'close calls and logged events',
+      count: breakdown.reports,
+      per: 25,
+      always: false,
+    },
+  ].filter((it) => it.always || it.count > 0);
   return (
     <details className="group mt-2 text-xs">
       <summary
@@ -513,7 +568,7 @@ function ScoreBreakdown({
       <ul className="mt-2 space-y-1.5">
         {items.map((it) => (
           <li
-            key={it.label}
+            key={`${it.label}-${it.per}`}
             className="flex items-baseline justify-between gap-3 tabular-nums"
           >
             <div className="flex flex-col">

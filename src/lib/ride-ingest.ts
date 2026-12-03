@@ -7,11 +7,14 @@ import {
 } from '@/lib/other-events';
 import {
   awardMilestones,
+  RIDE_CELL_STATS_SQL,
+  RIDE_REPORT_STATS_SQL,
   awardRideAchievements,
   HIGH_BUMP_G,
   refreshAchievementPoints,
   type Award,
 } from '@/lib/achievements';
+import { clearRideReports, scoreRideReports } from '@/lib/report-scoring';
 import { recomputeRideScore } from '@/lib/scoring';
 
 // Shared ride-ingest pipeline. POST /api/sync/ride (iOS uploads) and
@@ -561,9 +564,19 @@ export async function applyRideUpload(
     }
   }
 
-  // Cell-discovery scoring. Idempotent on re-upload — wipes this
-  // ride's score_events first, then assigns tiers against the
-  // current state. Eligibility matches the public-aggregate rule.
+  // Report scoring (close calls + logged events). Runs before cell
+  // scoring so the user_scores refresh at the end of
+  // recomputeRideScore picks up both. Same eligibility rule.
+  if (willBeInPublic) {
+    await scoreRideReports(client, userId, [payload.id]);
+  } else {
+    await clearRideReports(client, payload.id);
+  }
+
+  // Cell-discovery scoring. Re-upload keeps the tiers cells already
+  // earned and scores only cells the ride did not cover before (see
+  // the finality note in scoring.ts). Eligibility matches the
+  // public-aggregate rule.
   {
     const cellsForScoring: { ix: number; iy: number }[] = [];
     if (willBeInPublic) {
@@ -599,19 +612,22 @@ export async function applyRideUpload(
       // arrays — "leave prior rows alone" — count what's stored.
       const [scoreAgg, counts] = await Promise.all([
         client.query<{ new_cells: string; revisits: string; ride_points: string }>(
-          `SELECT
-             COUNT(*) FILTER (WHERE points IN (10, 5)) AS new_cells,
-             COUNT(*) FILTER (WHERE points IN (1, 3))  AS revisits,
-             COALESCE(SUM(points), 0)                  AS ride_points
-           FROM score_events
-            WHERE ride_uuid = $1 AND withdrawn_at IS NULL`,
+          `SELECT ${RIDE_CELL_STATS_SQL}
+             FROM score_events se
+            WHERE se.ride_uuid = $1 AND se.withdrawn_at IS NULL`,
           [payload.id],
         ),
+        // Survivor and Lane Scout count only reports that scored (see
+        // report-scoring.ts), so standing still and tapping can't farm
+        // them.
         client.query<{ close_calls: string; blocked_lanes: string }>(
-          `SELECT
-             (SELECT COUNT(*) FROM close_call_events WHERE ride_uuid = $1) AS close_calls,
-             (SELECT COUNT(*) FROM other_events
-               WHERE ride_uuid = $1 AND is_public_eligible AND kind = 'blocked-lane') AS blocked_lanes`,
+          `SELECT ${RIDE_REPORT_STATS_SQL}
+             FROM report_score_events rse
+             LEFT JOIN other_events o
+               ON rse.source = 'other'
+              AND o.ride_uuid = rse.ride_uuid
+              AND o.event_uuid = rse.event_uuid
+            WHERE rse.ride_uuid = $1 AND rse.withdrawn_at IS NULL`,
           [payload.id],
         ),
       ]);

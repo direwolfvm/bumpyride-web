@@ -61,12 +61,16 @@ export default async function ScorePage() {
 
   const totalPoints = Number(score?.totalPoints ?? 0);
   const achievementPoints = Number(score?.achievementPoints ?? 0);
-  const combinedPoints = totalPoints + achievementPoints;
+  const reportPoints = Number(score?.reportPoints ?? 0);
+  const combinedPoints = totalPoints + achievementPoints + reportPoints;
   const firstEver = score?.firstEverCount ?? 0;
   const firstForYou = score?.firstUserCount ?? 0;
   const staleRefresh = score?.staleRefreshCount ?? 0;
+  const homeTurf2 = score?.homeTurf2Count ?? 0;
+  const homeTurf3 = score?.homeTurf3Count ?? 0;
   const repeat = score?.repeatCount ?? 0;
-  // Level runs on the combined total (discovery + achievements).
+  const reportCount = score?.reportCount ?? 0;
+  // Level runs on the combined total (cells + reports + achievements).
   const { level, nextThreshold, progress } = levelFor(combinedPoints);
 
   const earnedById = new Map(
@@ -84,8 +88,8 @@ export default async function ScorePage() {
       </h1>
       <p className="mt-2 text-text-muted">
         Each 20 ft cell on the public bump map is worth points. Cover new
-        ground, return often. Only mounted-mode rides with public sharing
-        on count.
+        ground, ride your regular routes, and report what you see. Only
+        mounted-mode rides with public sharing on count.
       </p>
 
       {/* Lifetime totals — every ride counts here, even pocket-mode
@@ -124,11 +128,21 @@ export default async function ScorePage() {
               </h2>
               <span className="text-sm tabular-nums text-text-muted">
                 {combinedPoints.toLocaleString()} pts
-                {achievementPoints > 0 && (
+                {(achievementPoints > 0 || reportPoints > 0) && (
                   <span className="text-text-dim">
                     {' '}
-                    ({totalPoints.toLocaleString()} discovery +{' '}
-                    {achievementPoints.toLocaleString()} achievements)
+                    ({[
+                      `${totalPoints.toLocaleString()} cells`,
+                      reportPoints > 0
+                        ? `${reportPoints.toLocaleString()} reports`
+                        : null,
+                      achievementPoints > 0
+                        ? `${achievementPoints.toLocaleString()} achievements`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' + ')}
+                    )
                   </span>
                 )}
               </span>
@@ -160,7 +174,7 @@ export default async function ScorePage() {
             )}
           </section>
 
-          <section className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <section className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <Breakdown
               label="First ever"
               caption="No one had recorded data in these cells before you."
@@ -183,11 +197,25 @@ export default async function ScorePage() {
               perCell="3 pts"
             />
             <Breakdown
+              label="Home turf"
+              caption="Cells you have ridden on 25+ days pay 2 points, and 3 from 50 days. Once per cell per day."
+              count={homeTurf2 + homeTurf3}
+              points={homeTurf2 * 2 + homeTurf3 * 3}
+              perCell="2–3 pts"
+            />
+            <Breakdown
               label="Return visits"
               caption="Rides through cells you'd already mapped recently."
               count={repeat}
               points={repeat * 1}
               perCell="1 pt"
+            />
+            <Breakdown
+              label="Reports"
+              caption="Close calls and logged events you reported while riding."
+              count={reportCount}
+              points={reportPoints}
+              perCell="25 pts"
             />
           </section>
 
@@ -277,8 +305,24 @@ export default async function ScorePage() {
             refreshing stale data on the map.
           </li>
           <li>
+            <strong className="text-text">Home turf: 2 or 3 points</strong>{' '}
+            — Your regular routes. Once you have recorded a cell on 25
+            different days, riding it pays 2 points, and 3 points from
+            50 days. It counts once per cell per day, so a second ride
+            through the same cell that day earns the usual 1 point.
+          </li>
+          <li>
             <strong className="text-text">1 point</strong> — A repeat
             visit to a cell someone measured within the last 10 days.
+          </li>
+          <li>
+            <strong className="text-text">25 points per report</strong> —
+            Close calls and logged events, including your own custom
+            ones. A report scores when you were moving, it is your first
+            report within 20 ft on that ride, and the ride has not used
+            up its allowance of 2 reports per km. Every report is still
+            saved and shown; these rules only decide which ones earn
+            points.
           </li>
           <li>
             Only your <strong>mounted-mode</strong> rides count, matching

@@ -7,12 +7,20 @@ import {
 } from '@/lib/other-events';
 import {
   awardMilestones,
+  RIDE_CELL_STATS_SQL,
+  RIDE_REPORT_STATS_SQL,
   awardRideAchievements,
   HIGH_BUMP_G,
   refreshAchievementPoints,
   type Award,
 } from '@/lib/achievements';
+import { clearRideReports, scoreRideReports } from '@/lib/report-scoring';
 import { recomputeRideScore } from '@/lib/scoring';
+import {
+  computeRideWeatherStats,
+  galeForceMph,
+  type RideWeatherStats,
+} from '@/lib/weather';
 
 // Shared ride-ingest pipeline. POST /api/sync/ride (iOS uploads) and
 // POST /api/me/rides/[ride]/edit (web trim/split) both funnel through
@@ -451,6 +459,98 @@ export async function applyRideUpload(
     );
   }
 
+  // Weather readings (WEATHER_IOS_HANDOFF.md). Same three states as
+  // the event arrays. Omitted / null is what every app that predates
+  // the feature sends, including on re-uploads of rides a newer app
+  // recorded, so it must leave stored readings untouched.
+  if (payload.weatherSamples !== undefined && payload.weatherSamples !== null) {
+    await client.query('DELETE FROM ride_weather_samples WHERE ride_uuid = $1', [
+      payload.id,
+    ]);
+    const ws = payload.weatherSamples;
+    if (ws.length > 0) {
+      await client.query(
+        `INSERT INTO ride_weather_samples (
+           ride_uuid, idx, timestamp, temperature_c, apparent_temperature_c,
+           wind_speed_mps, wind_direction_deg, wind_gust_mps, condition
+         )
+         SELECT $1, (s.n - 1)::int, s.ts, s.t, s.at, s.wsp, s.wd, s.wg, s.cond
+           FROM unnest($2::timestamptz[], $3::float8[], $4::float8[],
+                       $5::float8[], $6::float8[], $7::float8[], $8::text[])
+                WITH ORDINALITY AS s(ts, t, at, wsp, wd, wg, cond, n)`,
+        [
+          payload.id,
+          ws.map((w) => w.timestamp),
+          ws.map((w) => w.temperatureC),
+          ws.map((w) => w.apparentTemperatureC),
+          ws.map((w) => w.windSpeedMps),
+          ws.map((w) => w.windDirectionDeg),
+          ws.map((w) => w.windGustMps ?? null),
+          ws.map((w) => w.condition),
+        ],
+      );
+    }
+    await client.query(
+      'UPDATE rides SET weather_samples_supported = TRUE WHERE ride_uuid = $1',
+      [payload.id],
+    );
+  }
+
+  // Weather stats, from the readings now stored and this upload's
+  // points. Recomputed on every upload so a trim (on any app version)
+  // re-measures against the readings the ride already has.
+  let weatherStats: RideWeatherStats | null = null;
+  {
+    const stored = await client.query<{
+      timestamp: Date;
+      apparent_temperature_c: number;
+      wind_speed_mps: number;
+      wind_direction_deg: number;
+      condition: string;
+    }>(
+      `SELECT timestamp, apparent_temperature_c, wind_speed_mps,
+              wind_direction_deg, condition
+         FROM ride_weather_samples WHERE ride_uuid = $1`,
+      [payload.id],
+    );
+    weatherStats = computeRideWeatherStats(
+      payload.points,
+      stored.rows.map((r) => ({
+        timestamp: r.timestamp,
+        apparentTemperatureC: r.apparent_temperature_c,
+        windSpeedMps: r.wind_speed_mps,
+        windDirectionDeg: r.wind_direction_deg,
+        condition: r.condition,
+      })),
+    );
+    if (weatherStats) {
+      await client.query(
+        `INSERT INTO ride_weather_stats
+           (ride_uuid, cold_m, heat_m, head6_m, head8_m, head10_m, tail8_m, covered_m, computed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+         ON CONFLICT (ride_uuid) DO UPDATE SET
+           cold_m = EXCLUDED.cold_m, heat_m = EXCLUDED.heat_m,
+           head6_m = EXCLUDED.head6_m, head8_m = EXCLUDED.head8_m,
+           head10_m = EXCLUDED.head10_m, tail8_m = EXCLUDED.tail8_m,
+           covered_m = EXCLUDED.covered_m, computed_at = EXCLUDED.computed_at`,
+        [
+          payload.id,
+          weatherStats.coldM,
+          weatherStats.heatM,
+          weatherStats.head6M,
+          weatherStats.head8M,
+          weatherStats.head10M,
+          weatherStats.tail8M,
+          weatherStats.coveredM,
+        ],
+      );
+    } else {
+      await client.query('DELETE FROM ride_weather_stats WHERE ride_uuid = $1', [
+        payload.id,
+      ]);
+    }
+  }
+
   // Apply bump_cells deltas. The map was built above from the
   // (wasInPublic, willBeInPublic) cases:
   //   was=T, will=T → net (new - old)         (re-sync, still eligible)
@@ -561,9 +661,19 @@ export async function applyRideUpload(
     }
   }
 
-  // Cell-discovery scoring. Idempotent on re-upload — wipes this
-  // ride's score_events first, then assigns tiers against the
-  // current state. Eligibility matches the public-aggregate rule.
+  // Report scoring (close calls + logged events). Runs before cell
+  // scoring so the user_scores refresh at the end of
+  // recomputeRideScore picks up both. Same eligibility rule.
+  if (willBeInPublic) {
+    await scoreRideReports(client, userId, [payload.id]);
+  } else {
+    await clearRideReports(client, payload.id);
+  }
+
+  // Cell-discovery scoring. Re-upload keeps the tiers cells already
+  // earned and scores only cells the ride did not cover before (see
+  // the finality note in scoring.ts). Eligibility matches the
+  // public-aggregate rule.
   {
     const cellsForScoring: { ix: number; iy: number }[] = [];
     if (willBeInPublic) {
@@ -599,19 +709,22 @@ export async function applyRideUpload(
       // arrays — "leave prior rows alone" — count what's stored.
       const [scoreAgg, counts] = await Promise.all([
         client.query<{ new_cells: string; revisits: string; ride_points: string }>(
-          `SELECT
-             COUNT(*) FILTER (WHERE points IN (10, 5)) AS new_cells,
-             COUNT(*) FILTER (WHERE points IN (1, 3))  AS revisits,
-             COALESCE(SUM(points), 0)                  AS ride_points
-           FROM score_events
-            WHERE ride_uuid = $1 AND withdrawn_at IS NULL`,
+          `SELECT ${RIDE_CELL_STATS_SQL}
+             FROM score_events se
+            WHERE se.ride_uuid = $1 AND se.withdrawn_at IS NULL`,
           [payload.id],
         ),
+        // Survivor and Lane Scout count only reports that scored (see
+        // report-scoring.ts), so standing still and tapping can't farm
+        // them.
         client.query<{ close_calls: string; blocked_lanes: string }>(
-          `SELECT
-             (SELECT COUNT(*) FROM close_call_events WHERE ride_uuid = $1) AS close_calls,
-             (SELECT COUNT(*) FROM other_events
-               WHERE ride_uuid = $1 AND is_public_eligible AND kind = 'blocked-lane') AS blocked_lanes`,
+          `SELECT ${RIDE_REPORT_STATS_SQL}
+             FROM report_score_events rse
+             LEFT JOIN other_events o
+               ON rse.source = 'other'
+              AND o.ride_uuid = rse.ride_uuid
+              AND o.event_uuid = rse.event_uuid
+            WHERE rse.ride_uuid = $1 AND rse.withdrawn_at IS NULL`,
           [payload.id],
         ),
       ]);
@@ -628,6 +741,7 @@ export async function applyRideUpload(
         avgBump: avgBumpiness,
         closeCalls: Number(counts.rows[0]?.close_calls ?? 0),
         blockedLanes: Number(counts.rows[0]?.blocked_lanes ?? 0),
+        galeForceMph: galeForceMph(weatherStats),
       };
     }
     const rideAwards = await awardRideAchievements(

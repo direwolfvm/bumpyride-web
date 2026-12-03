@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { GALE_FORCE_MPH_SQL, METERS_PER_MILE } from '@/lib/weather';
 
 // Achievement registry + award engine. Tiers are fixed at 100 / 200 /
 // 400 points. Calibrated against a real 150-ride / 90-day / 833-mile
@@ -27,7 +28,9 @@ export type Tier = { threshold: number; points: AchievementPoints };
 export type PerRideAchievement = {
   id: string;
   name: string;
-  category: 'ride' | 'exploration' | 'surface' | 'safety';
+  // iOS decodes category as a free string and gives unknown ones their
+  // own section, so a new category is safe for older apps.
+  category: 'ride' | 'exploration' | 'surface' | 'safety' | 'weather';
   description: string;
   // Metric key into RideAchievementStats.
   metric: keyof RideAchievementStats;
@@ -44,22 +47,59 @@ export type MilestoneAchievement = {
   id: string;
   name: string;
   description: string;
-  metric: 'totalMiles' | 'totalRides' | 'totalCells' | 'totalHours';
+  metric:
+    | 'totalMiles'
+    | 'totalRides'
+    | 'totalCells'
+    | 'totalHours'
+    | 'coldMiles'
+    | 'heatMiles'
+    | 'headwindMiles'
+    | 'tailwindMiles'
+    | 'allWeather';
   tiers: readonly Tier[];
+  // Registry category; 'milestone' when omitted.
+  category?: 'weather';
 };
 
 export type RideAchievementStats = {
   distanceMi: number;
   durationMin: number;
-  newCells: number;      // score_events tiers 10 + 5 for the ride
-  ridePoints: number;    // SUM(score_events.points) for the ride
-  revisits: number;      // score_events tiers 1 + 3 for the ride
+  newCells: number;      // score_events first_ever + first_for_you rows
+  ridePoints: number;    // discovery points: cell points, home turf counted as 1
+  revisits: number;      // every other score_events row for the ride
   highBumpSamples: number; // ride points with bumpiness >= 1.5 g
   maxBump: number;       // g
   avgBump: number;       // g
-  closeCalls: number;
-  blockedLanes: number;  // public-eligible blocked-lane other events
+  closeCalls: number;    // close calls that scored (report-scoring.ts)
+  blockedLanes: number;  // public-eligible blocked lanes that scored
+  galeForceMph: number;  // 0, 6, 8 or 10 (weather.ts galeForceMph)
 };
+
+// Per-ride cell stats, as select-list aggregates over `score_events se`
+// (filter to one ride's active rows in the caller). Shared by the live
+// path (ride-ingest.ts) and the opt-in backfill below.
+//
+// ride_points feeds Big Haul ("a mountain of discovery points"). Home
+// turf rows count as the 1 point a repeat visit would otherwise earn:
+// the home-turf rate already rewards the commute, and paying Big Haul
+// on top would hand it out for riding the same route every day.
+export const RIDE_CELL_STATS_SQL = `
+  COUNT(*) FILTER (WHERE se.tier IN ('first_ever', 'first_for_you')) AS new_cells,
+  COUNT(*) FILTER (WHERE se.tier NOT IN ('first_ever', 'first_for_you')) AS revisits,
+  COALESCE(SUM(CASE WHEN se.tier IN ('home_turf_2', 'home_turf_3') THEN 1
+                    ELSE se.points END), 0) AS ride_points
+`;
+
+// Per-ride report stats, as select-list aggregates over
+// `report_score_events rse LEFT JOIN other_events o` (joined on
+// source = 'other' + ride + event; filter to one ride's active rows in
+// the caller). Only reports that scored count, so tapping while
+// standing still can't farm Survivor or Lane Scout.
+export const RIDE_REPORT_STATS_SQL = `
+  COUNT(*) FILTER (WHERE rse.source = 'close-call') AS close_calls,
+  COUNT(*) FILTER (WHERE o.is_public_eligible AND o.kind = 'blocked-lane') AS blocked_lanes
+`;
 
 // Threshold for a "high bump" sample, in g. Shared with the backfill
 // SQL in migration 0020.
@@ -200,6 +240,21 @@ export const PER_RIDE_ACHIEVEMENTS: readonly PerRideAchievement[] = [
       { threshold: 5, points: 400 },
     ],
   },
+  {
+    // Needs weather readings (WEATHER_IOS_HANDOFF.md). Rides from apps
+    // that don't save weather score 0 here, as for every weather award.
+    id: 'gale-force',
+    name: 'Gale Force',
+    category: 'weather',
+    description: 'Ride 2+ miles into a head-on wind of 6, 8 or 10 mph.',
+    metric: 'galeForceMph',
+    direction: 'gte',
+    tiers: [
+      { threshold: 6, points: 100 },
+      { threshold: 8, points: 200 },
+      { threshold: 10, points: 400 },
+    ],
+  },
 ];
 
 export const MILESTONE_ACHIEVEMENTS: readonly MilestoneAchievement[] = [
@@ -261,7 +316,81 @@ export const MILESTONE_ACHIEVEMENTS: readonly MilestoneAchievement[] = [
       { threshold: 250, points: 400 },
     ],
   },
+  // Weather ladders. Distance in a band of conditions, never severity:
+  // no extra for colder, hotter or windier, nothing above 100 °F
+  // feels-like, and nothing in rain, snow, ice or storms (weather.ts).
+  {
+    id: 'frost-line',
+    name: 'Frost Line',
+    description: 'Lifetime miles at feels-like 40 °F or colder.',
+    metric: 'coldMiles',
+    category: 'weather',
+    tiers: [
+      { threshold: 25, points: 100 },
+      { threshold: 100, points: 100 },
+      { threshold: 250, points: 200 },
+      { threshold: 500, points: 400 },
+      { threshold: 1000, points: 400 },
+    ],
+  },
+  {
+    id: 'dog-days',
+    name: 'Dog Days',
+    description: 'Lifetime miles at feels-like 86–100 °F.',
+    metric: 'heatMiles',
+    category: 'weather',
+    tiers: [
+      { threshold: 25, points: 100 },
+      { threshold: 100, points: 100 },
+      { threshold: 250, points: 200 },
+      { threshold: 500, points: 400 },
+      { threshold: 1000, points: 400 },
+    ],
+  },
+  {
+    id: 'into-the-wind',
+    name: 'Into the Wind',
+    description: 'Lifetime miles into a head-on wind of 8+ mph.',
+    metric: 'headwindMiles',
+    category: 'weather',
+    tiers: [
+      { threshold: 10, points: 100 },
+      { threshold: 25, points: 100 },
+      { threshold: 50, points: 200 },
+      { threshold: 100, points: 400 },
+      { threshold: 250, points: 400 },
+    ],
+  },
+  {
+    id: 'wind-at-your-back',
+    name: 'Wind at Your Back',
+    description: 'Lifetime miles with a tailwind of 8+ mph.',
+    metric: 'tailwindMiles',
+    category: 'weather',
+    tiers: [
+      { threshold: 10, points: 100 },
+      { threshold: 25, points: 100 },
+      { threshold: 50, points: 200 },
+      { threshold: 100, points: 400 },
+    ],
+  },
+  {
+    id: 'all-weather',
+    name: 'All-Weather',
+    description: 'Reach the first rung of all four weather ladders.',
+    metric: 'allWeather',
+    category: 'weather',
+    tiers: [{ threshold: 1, points: 400 }],
+  },
 ];
+
+// The ladders All-Weather needs a first rung on.
+const ALL_WEATHER_LADDERS = [
+  'frost-line',
+  'dog-days',
+  'into-the-wind',
+  'wind-at-your-back',
+] as const;
 
 export type Award = {
   achievementId: string;
@@ -346,15 +475,24 @@ export async function awardMilestones(
     total_rides: number;
     total_hours: number;
     total_cells: number;
+    cold_miles: number;
+    heat_miles: number;
+    headwind_miles: number;
+    tailwind_miles: number;
   }>(
     `SELECT
        COALESCE(SUM(r.distance_m) / 1609.344, 0)::float8 AS total_miles,
        COUNT(*)::int AS total_rides,
        COALESCE(SUM(EXTRACT(EPOCH FROM (r.ended_at - r.started_at))) / 3600, 0)::float8 AS total_hours,
        (SELECT COUNT(DISTINCT (se.ix, se.iy)) FROM score_events se
-         WHERE se.user_id = $1 AND se.withdrawn_at IS NULL)::int AS total_cells
+         WHERE se.user_id = $1 AND se.withdrawn_at IS NULL)::int AS total_cells,
+       COALESCE(SUM(ws.cold_m)  / ${METERS_PER_MILE}, 0)::float8 AS cold_miles,
+       COALESCE(SUM(ws.heat_m)  / ${METERS_PER_MILE}, 0)::float8 AS heat_miles,
+       COALESCE(SUM(ws.head8_m) / ${METERS_PER_MILE}, 0)::float8 AS headwind_miles,
+       COALESCE(SUM(ws.tail8_m) / ${METERS_PER_MILE}, 0)::float8 AS tailwind_miles
      FROM rides r
      JOIN users u ON u.id = r.user_id
+     LEFT JOIN ride_weather_stats ws ON ws.ride_uuid = r.ride_uuid
      WHERE r.user_id = $1
        AND u.share_to_public_map = TRUE
        AND r.pocket_mode IS DISTINCT FROM TRUE`,
@@ -366,7 +504,18 @@ export async function awardMilestones(
     totalRides: Number(row?.total_rides ?? 0),
     totalCells: Number(row?.total_cells ?? 0),
     totalHours: Number(row?.total_hours ?? 0),
+    coldMiles: Number(row?.cold_miles ?? 0),
+    heatMiles: Number(row?.heat_miles ?? 0),
+    headwindMiles: Number(row?.headwind_miles ?? 0),
+    tailwindMiles: Number(row?.tailwind_miles ?? 0),
+    allWeather: 0,
   };
+  current.allWeather = ALL_WEATHER_LADDERS.every((id) => {
+    const ladder = MILESTONE_ACHIEVEMENTS.find((m) => m.id === id)!;
+    return current[ladder.metric] >= ladder.tiers[0].threshold;
+  })
+    ? 1
+    : 0;
 
   const fresh: Award[] = [];
   for (const m of MILESTONE_ACHIEVEMENTS) {
@@ -457,19 +606,29 @@ export async function backfillUserAchievements(
       r.avg_bumpiness AS avg_bump,
       (SELECT COUNT(*) FROM ride_points rp
         WHERE rp.ride_uuid = r.ride_uuid AND rp.bumpiness >= ${HIGH_BUMP_G}) AS high_bump,
-      (SELECT COUNT(*) FROM close_call_events c WHERE c.ride_uuid = r.ride_uuid) AS close_calls,
-      (SELECT COUNT(*) FROM other_events o
-        WHERE o.ride_uuid = r.ride_uuid AND o.is_public_eligible AND o.kind = 'blocked-lane') AS blocked_lanes,
-      COALESCE((SELECT COUNT(*) FROM score_events se
-        WHERE se.ride_uuid = r.ride_uuid AND se.withdrawn_at IS NULL
-          AND se.points IN (10, 5)), 0) AS new_cells,
-      COALESCE((SELECT COUNT(*) FROM score_events se
-        WHERE se.ride_uuid = r.ride_uuid AND se.withdrawn_at IS NULL
-          AND se.points IN (1, 3)), 0) AS revisits,
-      COALESCE((SELECT SUM(se.points) FROM score_events se
-        WHERE se.ride_uuid = r.ride_uuid AND se.withdrawn_at IS NULL), 0) AS ride_points
+      rs.close_calls,
+      rs.blocked_lanes,
+      cs.new_cells,
+      cs.revisits,
+      cs.ride_points,
+      ${GALE_FORCE_MPH_SQL} AS gale_force_mph
     FROM rides r
     JOIN users u ON u.id = r.user_id
+    LEFT JOIN ride_weather_stats ws ON ws.ride_uuid = r.ride_uuid
+    CROSS JOIN LATERAL (
+      SELECT ${RIDE_CELL_STATS_SQL}
+        FROM score_events se
+       WHERE se.ride_uuid = r.ride_uuid AND se.withdrawn_at IS NULL
+    ) cs
+    CROSS JOIN LATERAL (
+      SELECT ${RIDE_REPORT_STATS_SQL}
+        FROM report_score_events rse
+        LEFT JOIN other_events o
+          ON rse.source = 'other'
+         AND o.ride_uuid = rse.ride_uuid
+         AND o.event_uuid = rse.event_uuid
+       WHERE rse.ride_uuid = r.ride_uuid AND rse.withdrawn_at IS NULL
+    ) rs
     WHERE r.user_id = $1
       AND u.share_to_public_map = TRUE
       AND r.pocket_mode IS DISTINCT FROM TRUE
@@ -537,6 +696,12 @@ export async function backfillUserAchievements(
       where: 'blocked_lanes >= 1',
       pointsCase: 'CASE WHEN blocked_lanes >= 5 THEN 400 WHEN blocked_lanes >= 3 THEN 200 ELSE 100 END',
       thresholdCase: 'CASE WHEN blocked_lanes >= 5 THEN 5 WHEN blocked_lanes >= 3 THEN 3 ELSE 1 END',
+    },
+    {
+      id: 'gale-force',
+      where: 'gale_force_mph >= 6',
+      pointsCase: 'CASE WHEN gale_force_mph >= 10 THEN 400 WHEN gale_force_mph >= 8 THEN 200 ELSE 100 END',
+      thresholdCase: 'gale_force_mph',
     },
   ];
 

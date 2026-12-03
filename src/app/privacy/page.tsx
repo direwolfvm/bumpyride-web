@@ -5,7 +5,7 @@ import Link from 'next/link';
 // time we rebuild the site; update it explicitly when the policy itself
 // changes. Apple's App Review will check this against the policy's
 // actual content.
-const EFFECTIVE_DATE = 'September 19, 2026';
+const EFFECTIVE_DATE = 'December 3, 2026';
 
 export const metadata: Metadata = {
   title: 'Privacy policy',
@@ -63,6 +63,13 @@ export default function PrivacyPage() {
           tapping <em>Log Close Call</em>. No severity, category, or
           notes are captured.
         </li>
+        <li>
+          <strong>Weather readings</strong> (app versions that save
+          them) — temperature, feels-like temperature, wind speed,
+          direction and gusts, and the general condition (such as
+          &ldquo;cloudy&rdquo; or &ldquo;rain&rdquo;), as fetched for the
+          live weather display while you record.
+        </li>
       </Ul>
       <p>The app also stores a few preferences on the device:</p>
       <Ul>
@@ -108,7 +115,10 @@ export default function PrivacyPage() {
           title, pocket-mode tag, plus (from iOS v1.3) per-point
           horizontal-acceleration, the ride&apos;s hard-brake events, and
           any close-call markers you logged. Deleting a close call on iOS
-          re-syncs the ride with the marker gone.
+          re-syncs the ride with the marker gone. From app versions that
+          save them, the ride&apos;s weather readings come too; we use
+          them only to award weather achievements, and they never appear
+          on the public map.
         </li>
         <li>
           <strong>Your pocket-mode calibration</strong> — a single per-user
@@ -223,8 +233,12 @@ export default function PrivacyPage() {
         <li>
           <strong>The iPhone app has no tracking of any kind.</strong> No
           analytics SDKs, no tracking SDKs, no ad SDKs, and no in-app
-          advertising. The only external network destination is
-          bumpyride.me itself, and only once you have paired a web account.
+          advertising. It talks to two outside services. To show the live
+          weather display, it asks Apple Weather for the conditions at
+          your current location, about every 15 minutes or 2 miles while
+          you record; that request carries no BumpyRide account details,
+          and Apple handles it under its own privacy policy. And once you
+          have paired a web account, it uploads to bumpyride.me itself.
         </li>
         <li>
           <strong>This website uses Google Analytics</strong> to count page

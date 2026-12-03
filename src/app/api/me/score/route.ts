@@ -15,13 +15,24 @@ export const dynamic = 'force-dynamic';
 // Response shape is deliberately small so iOS can poll it cheaply:
 //
 //   {
-//     "totalPoints":     2147,
-//     "breakdown": {
-//       "firstEver":     12,   // count of 10-pt cells
-//       "firstForYou":   84,   // count of 5-pt cells
-//       "staleRefresh":  31,   // count of 3-pt refresh rows
-//       "repeat":        465   // count of 1-pt (ride, cell) rows
+//     "totalPoints":     2147, // cell points only
+//     "achievementPoints": 600,
+//     "reportPoints":    150,  // scored close calls + logged events
+//     "reportCount":     6,    // ... 25 pts each
+//     "combinedPoints":  2897, // all three; the level runs on this
+//     "breakdown": {           // counts of (ride, cell) rows by tier
+//       "firstEver":     12,   // 10 pts each
+//       "firstForYou":   84,   // 5 pts each
+//       "staleRefresh":  31,   // 3 pts each (refreshed stale data)
+//       "homeTurf3":     40,   // 3 pts each (home turf, 50+ days)
+//       "homeTurf2":     55,   // 2 pts each (home turf, 25+ days)
+//       "repeat":        465   // 1 pt each
 //     },
+//
+// Every breakdown key is "count x fixed points", which is how iOS
+// renders it, so the 3-pt home turf rows get their own key rather than
+// joining staleRefresh. homeTurf2/3, reportPoints and reportCount are
+// additive (migration 0025); older clients ignore them.
 //     "level": {
 //       "index":         11,   // 1..20
 //       "name":          "Drain Detective",
@@ -57,15 +68,19 @@ export async function GET(req: NextRequest) {
 
   const totalPoints = Number(score?.totalPoints ?? 0);
   const achievementPoints = Number(score?.achievementPoints ?? 0);
-  // The level ladder runs on the COMBINED total: discovery points +
-  // achievement points. totalPoints stays discovery-only for
-  // backward compatibility with existing iOS parsing; combinedPoints
-  // is additive. See bumpy-ride/docs/ACHIEVEMENTS_IOS_HANDOFF.md.
-  const combinedPoints = totalPoints + achievementPoints;
+  const reportPoints = Number(score?.reportPoints ?? 0);
+  // The level ladder runs on the COMBINED total: cell points +
+  // achievement points + report points. totalPoints stays cells-only
+  // for backward compatibility with existing iOS parsing;
+  // combinedPoints is what iOS shows as the big number. See
+  // bumpy-ride/docs/ACHIEVEMENTS_IOS_HANDOFF.md.
+  const combinedPoints = totalPoints + achievementPoints + reportPoints;
   const breakdown = {
     firstEver: score?.firstEverCount ?? 0,
     firstForYou: score?.firstUserCount ?? 0,
     staleRefresh: score?.staleRefreshCount ?? 0,
+    homeTurf3: score?.homeTurf3Count ?? 0,
+    homeTurf2: score?.homeTurf2Count ?? 0,
     repeat: score?.repeatCount ?? 0,
   };
   const { level, nextThreshold, progress } = levelFor(combinedPoints);
@@ -73,6 +88,8 @@ export async function GET(req: NextRequest) {
   return NextResponse.json({
     totalPoints,
     achievementPoints,
+    reportPoints,
+    reportCount: score?.reportCount ?? 0,
     combinedPoints,
     breakdown,
     level: {

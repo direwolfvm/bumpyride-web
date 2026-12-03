@@ -5,6 +5,7 @@ import {
   closeCallEvents,
   otherEvents,
   ridePoints,
+  rideWeatherSamples,
   rides,
 } from '@/db/schema';
 
@@ -75,6 +76,19 @@ export type RideExportPayload = {
   // stamped by iOS on upload or by the server on web edits. Omitted
   // when the ride has never been edited. See RIDE_EDIT_WEB_HANDOFF.md.
   editedAt?: string;
+  // WeatherKit readings saved while recording (WEATHER_IOS_HANDOFF.md).
+  // OMITTED, not null, when no upload ever carried the field, so a ride
+  // from an older app restores exactly as it was sent. Apps that don't
+  // know the key ignore it.
+  weatherSamples?: Array<{
+    timestamp: string;
+    temperatureC: number;
+    apparentTemperatureC: number;
+    windSpeedMps: number;
+    windDirectionDeg: number;
+    windGustMps?: number;
+    condition: string;
+  }>;
 };
 
 export type RideExportDerived = {
@@ -103,7 +117,7 @@ export async function loadRideExport(
   });
   if (!ride) return null;
 
-  const [points, brakes, closeCalls, others] = await Promise.all([
+  const [points, brakes, closeCalls, others, weather] = await Promise.all([
     db
       .select({
         id: ridePoints.pointUuid,
@@ -154,6 +168,13 @@ export async function loadRideExport(
       .from(otherEvents)
       .where(eq(otherEvents.rideUuid, rideUuid))
       .orderBy(asc(otherEvents.timestamp)),
+    ride.weatherSamplesSupported
+      ? db
+          .select()
+          .from(rideWeatherSamples)
+          .where(eq(rideWeatherSamples.rideUuid, rideUuid))
+          .orderBy(asc(rideWeatherSamples.idx))
+      : Promise.resolve([]),
   ]);
 
   const payload: RideExportPayload = {
@@ -210,6 +231,19 @@ export async function loadRideExport(
           isCustom: o.isCustom,
         }))
       : null,
+    ...(ride.weatherSamplesSupported
+      ? {
+          weatherSamples: weather.map((w) => ({
+            timestamp: w.timestamp.toISOString(),
+            temperatureC: w.temperatureC,
+            apparentTemperatureC: w.apparentTemperatureC,
+            windSpeedMps: w.windSpeedMps,
+            windDirectionDeg: w.windDirectionDeg,
+            ...(w.windGustMps !== null ? { windGustMps: w.windGustMps } : {}),
+            condition: w.condition,
+          })),
+        }
+      : {}),
   };
 
   const derived: RideExportDerived = {

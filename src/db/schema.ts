@@ -196,6 +196,9 @@ export const rides = pgTable(
     // FALSE until iOS has uploaded a (possibly empty) otherEvents
     // array (iOS v2.0). Same three-state semantics as closeCalls.
     otherEventsSupported: boolean('other_events_supported').notNull().default(false),
+    // Ride.weatherSamples was carried by some upload (migration 0026).
+    // FALSE = older app / predates the feature; export omits the key.
+    weatherSamplesSupported: boolean('weather_samples_supported').notNull().default(false),
     // Device-local HKWorkout UUID (iOS v1.5) — set when the ride was
     // exported to Apple Health on the uploading device. Opaque
     // round-trip-only value; TEXT (not uuid) so the client's exact
@@ -363,6 +366,10 @@ export const scoreEvents = pgTable(
       .references(() => rides.rideUuid, { onDelete: 'cascade' }),
     ix: integer('ix').notNull(),
     iy: integer('iy').notNull(),
+    // first_ever | first_for_you | refreshed | home_turf_3 |
+    // home_turf_2 | repeat (migration 0025). Never infer it from
+    // points: 3 is either refreshed or home_turf_3.
+    tier: text('tier').notNull(),
     points: integer('points').notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     // Set when the owner turns public sharing off. The row is kept so
@@ -386,6 +393,66 @@ export const scoreEvents = pgTable(
 // Cached per-user totals so the score page + iOS GET /api/me/score
 // don't aggregate score_events on every read. Updated incrementally
 // inside the ride sync + sharing toggle transactions.
+// WeatherKit readings iOS saved while recording (migration 0026).
+export const rideWeatherSamples = pgTable(
+  'ride_weather_samples',
+  {
+    rideUuid: uuid('ride_uuid')
+      .notNull()
+      .references(() => rides.rideUuid, { onDelete: 'cascade' }),
+    idx: integer('idx').notNull(),
+    timestamp: timestamp('timestamp', { withTimezone: true }).notNull(),
+    temperatureC: doublePrecision('temperature_c').notNull(),
+    apparentTemperatureC: doublePrecision('apparent_temperature_c').notNull(),
+    windSpeedMps: doublePrecision('wind_speed_mps').notNull(),
+    windDirectionDeg: doublePrecision('wind_direction_deg').notNull(),
+    windGustMps: doublePrecision('wind_gust_mps'),
+    // WeatherCondition raw value, verbatim (open set).
+    condition: text('condition').notNull(),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.rideUuid, t.idx] }),
+  }),
+);
+
+// Per-ride distance in each weather band (src/lib/weather.ts).
+export const rideWeatherStats = pgTable('ride_weather_stats', {
+  rideUuid: uuid('ride_uuid')
+    .primaryKey()
+    .references(() => rides.rideUuid, { onDelete: 'cascade' }),
+  coldM: doublePrecision('cold_m').notNull(),
+  heatM: doublePrecision('heat_m').notNull(),
+  head6M: doublePrecision('head6_m').notNull(),
+  head8M: doublePrecision('head8_m').notNull(),
+  head10M: doublePrecision('head10_m').notNull(),
+  tail8M: doublePrecision('tail8_m').notNull(),
+  coveredM: doublePrecision('covered_m').notNull(),
+  computedAt: timestamp('computed_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+// Points for close calls and logged events that pass the scoring
+// rules in src/lib/report-scoring.ts (migration 0025).
+export const reportScoreEvents = pgTable(
+  'report_score_events',
+  {
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    rideUuid: uuid('ride_uuid')
+      .notNull()
+      .references(() => rides.rideUuid, { onDelete: 'cascade' }),
+    // 'close-call' | 'other' — which table event_uuid lives in.
+    source: text('source').notNull(),
+    eventUuid: uuid('event_uuid').notNull(),
+    points: integer('points').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+    withdrawnAt: timestamp('withdrawn_at', { withTimezone: true }),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.rideUuid, t.source, t.eventUuid] }),
+  }),
+);
+
 export const userScores = pgTable('user_scores', {
   userId: uuid('user_id')
     .primaryKey()
@@ -398,6 +465,15 @@ export const userScores = pgTable('user_scores', {
   // (see src/lib/scoring.ts). 3 pts each.
   staleRefreshCount: integer('stale_refresh_count').notNull().default(0),
   repeatCount: integer('repeat_count').notNull().default(0),
+  // Home turf repeats (migration 0025): 2 pts from 25 earlier days in
+  // the cell, 3 pts from 50.
+  homeTurf2Count: integer('home_turf_2_count').notNull().default(0),
+  homeTurf3Count: integer('home_turf_3_count').notNull().default(0),
+  // Sum / count of active report_score_events. Separate from
+  // totalPoints (cells) like achievementPoints; the level ladder runs
+  // on all three combined.
+  reportPoints: bigint('report_points', { mode: 'number' }).notNull().default(0),
+  reportCount: integer('report_count').notNull().default(0),
   // Sum of achievement_events.points for the user. Separate from
   // totalPoints (discovery) so both surfaces can be shown; the level
   // ladder runs on the combined total.

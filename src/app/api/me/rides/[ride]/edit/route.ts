@@ -76,6 +76,31 @@ function filterEvents(
 }
 
 /**
+ * The weather readings that belong to a slice spanning [start, end]:
+ * those inside it, plus the last one before it (still the weather at
+ * the slice's start — iOS refreshes every 15 min, so a short slice may
+ * have no reading of its own). Omitted stays omitted.
+ */
+function sliceWeather(
+  samples: RideExportPayload['weatherSamples'],
+  start: string,
+  end: string,
+): RideExportPayload['weatherSamples'] {
+  if (samples === undefined) return undefined;
+  const t0 = Date.parse(start);
+  const t1 = Date.parse(end);
+  const inside = samples.filter((w) => {
+    const t = Date.parse(w.timestamp);
+    return t >= t0 && t <= t1;
+  });
+  const before = samples
+    .filter((w) => Date.parse(w.timestamp) < t0)
+    .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
+    .pop();
+  return before ? [before, ...inside] : inside;
+}
+
+/**
  * Assemble one output ride from a slice of the source payload.
  *
  * Carry-by-default: we SPREAD the loaded payload and override only the
@@ -91,6 +116,8 @@ function filterEvents(
  *   - healthKitWorkoutUUID -> dropped; the Apple Health workout link
  *     describes the pre-edit ride on the recording device
  *   - editedAt -> not carried; the caller stamps a fresh value
+ *   - weatherSamples -> sliced to the new span (sliceWeather), so a
+ *     split doesn't hand both halves every reading
  */
 function buildSlice(
   src: RideExportPayload,
@@ -106,14 +133,17 @@ function buildSlice(
     editedAt: _restampedByCaller,
     ...carried
   } = src;
+  const startedAt = args.points[0].timestamp;
+  const endedAt = args.points[args.points.length - 1].timestamp;
   return {
     ...carried,
     id: args.id,
     title: args.title,
-    startedAt: args.points[0].timestamp,
-    endedAt: args.points[args.points.length - 1].timestamp,
+    startedAt,
+    endedAt,
     points: args.points,
     ...args.events,
+    weatherSamples: sliceWeather(src.weatherSamples, startedAt, endedAt),
   };
 }
 

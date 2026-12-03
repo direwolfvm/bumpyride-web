@@ -338,6 +338,14 @@ export default async function ScorePage() {
             overall score.
           </li>
           <li>
+            <strong className="text-text">Weather achievements</strong> —
+            for riding in the cold, the heat, and the wind. They need
+            rides recorded with an app version that saves the weather.
+            They reward distance ridden in a range of conditions, never
+            how extreme it was: nothing counts above 100 °F feels-like,
+            or in rain, snow, ice or storms.
+          </li>
+          <li>
             Turning public sharing off resets your score to zero —
             achievements included. Turning it back on gives you exactly
             what you had: points are restored as they were awarded, not

@@ -93,6 +93,39 @@ export const otherEventSchema = z.object({
   isCustom: z.boolean(),
 });
 
+// One WeatherKit reading saved while recording (WEATHER_IOS_HANDOFF.md).
+// Wire units: °C and m/s. windDirectionDeg is where the wind comes
+// FROM. `condition` is a WeatherCondition raw value — an open set, so a
+// bounded string, never an enum.
+export const weatherSampleSchema = z.object({
+  timestamp: z.string().datetime({ offset: true }),
+  temperatureC: z.number().min(-80).max(70).pipe(finite),
+  apparentTemperatureC: z.number().min(-100).max(80).pipe(finite),
+  windSpeedMps: z.number().min(0).max(120).pipe(finite),
+  windDirectionDeg: z.number().min(0).max(360).pipe(finite),
+  windGustMps: z.number().min(0).max(150).pipe(finite).nullish(),
+  condition: z.string().min(1).max(64),
+});
+
+export const MAX_WEATHER_SAMPLES = 500;
+
+// Weather must never cost a rider their ride. Unlike every other field,
+// a bad reading is DROPPED rather than failing the upload: a reading
+// out of range, a field renamed by a newer app, or a value that isn't
+// an array at all (treated as omitted). Everything that does parse is
+// kept, up to MAX_WEATHER_SAMPLES.
+const lenientWeatherSamples = z.preprocess((v) => {
+  if (v === undefined || v === null) return v;
+  if (!Array.isArray(v)) return undefined;
+  const kept: unknown[] = [];
+  for (const item of v) {
+    if (kept.length >= MAX_WEATHER_SAMPLES) break;
+    const r = weatherSampleSchema.safeParse(item);
+    if (r.success) kept.push(r.data);
+  }
+  return kept;
+}, z.array(weatherSampleSchema).nullish());
+
 export const rideSchema = z.object({
   schemaVersion: z
     .number()
@@ -142,6 +175,13 @@ export const rideSchema = z.object({
   // on ingest — see RIDE_EDIT_WEB_HANDOFF.md's conflict rule. Values
   // in the future relative to server time are clamped on ingest.
   editedAt: z.string().datetime({ offset: true }).nullish(),
+  // Optional, WEATHER_IOS_HANDOFF.md. Same three states as the event
+  // arrays — omitted / null leaves stored readings alone, so an older
+  // app re-uploading a ride a newer app recorded can't erase them:
+  //   - omitted / null  -> app doesn't save weather; keep what's stored
+  //   - []              -> no reading succeeded during the ride
+  //   - [ ... ]         -> the readings
+  weatherSamples: lenientWeatherSamples,
 });
 
 export type RidePayload = z.infer<typeof rideSchema>;
@@ -149,3 +189,4 @@ export type RidePointPayload = z.infer<typeof ridePointSchema>;
 export type BrakeEventPayload = z.infer<typeof brakeEventSchema>;
 export type CloseCallEventPayload = z.infer<typeof closeCallEventSchema>;
 export type OtherEventPayload = z.infer<typeof otherEventSchema>;
+export type WeatherSamplePayload = z.infer<typeof weatherSampleSchema>;

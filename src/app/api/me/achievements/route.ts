@@ -63,7 +63,7 @@ export async function GET(req: NextRequest) {
     ...MILESTONE_ACHIEVEMENTS.map((a) => ({
       id: a.id,
       name: a.name,
-      category: 'milestone' as const,
+      category: a.category ?? ('milestone' as const),
       description: a.description,
       kind: 'milestone' as const,
       tiers: a.tiers,

@@ -196,6 +196,9 @@ export const rides = pgTable(
     // FALSE until iOS has uploaded a (possibly empty) otherEvents
     // array (iOS v2.0). Same three-state semantics as closeCalls.
     otherEventsSupported: boolean('other_events_supported').notNull().default(false),
+    // Ride.weatherSamples was carried by some upload (migration 0026).
+    // FALSE = older app / predates the feature; export omits the key.
+    weatherSamplesSupported: boolean('weather_samples_supported').notNull().default(false),
     // Device-local HKWorkout UUID (iOS v1.5) — set when the ride was
     // exported to Apple Health on the uploading device. Opaque
     // round-trip-only value; TEXT (not uuid) so the client's exact
@@ -390,6 +393,43 @@ export const scoreEvents = pgTable(
 // Cached per-user totals so the score page + iOS GET /api/me/score
 // don't aggregate score_events on every read. Updated incrementally
 // inside the ride sync + sharing toggle transactions.
+// WeatherKit readings iOS saved while recording (migration 0026).
+export const rideWeatherSamples = pgTable(
+  'ride_weather_samples',
+  {
+    rideUuid: uuid('ride_uuid')
+      .notNull()
+      .references(() => rides.rideUuid, { onDelete: 'cascade' }),
+    idx: integer('idx').notNull(),
+    timestamp: timestamp('timestamp', { withTimezone: true }).notNull(),
+    temperatureC: doublePrecision('temperature_c').notNull(),
+    apparentTemperatureC: doublePrecision('apparent_temperature_c').notNull(),
+    windSpeedMps: doublePrecision('wind_speed_mps').notNull(),
+    windDirectionDeg: doublePrecision('wind_direction_deg').notNull(),
+    windGustMps: doublePrecision('wind_gust_mps'),
+    // WeatherCondition raw value, verbatim (open set).
+    condition: text('condition').notNull(),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.rideUuid, t.idx] }),
+  }),
+);
+
+// Per-ride distance in each weather band (src/lib/weather.ts).
+export const rideWeatherStats = pgTable('ride_weather_stats', {
+  rideUuid: uuid('ride_uuid')
+    .primaryKey()
+    .references(() => rides.rideUuid, { onDelete: 'cascade' }),
+  coldM: doublePrecision('cold_m').notNull(),
+  heatM: doublePrecision('heat_m').notNull(),
+  head6M: doublePrecision('head6_m').notNull(),
+  head8M: doublePrecision('head8_m').notNull(),
+  head10M: doublePrecision('head10_m').notNull(),
+  tail8M: doublePrecision('tail8_m').notNull(),
+  coveredM: doublePrecision('covered_m').notNull(),
+  computedAt: timestamp('computed_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 // Points for close calls and logged events that pass the scoring
 // rules in src/lib/report-scoring.ts (migration 0025).
 export const reportScoreEvents = pgTable(

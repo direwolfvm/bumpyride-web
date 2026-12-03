@@ -89,9 +89,10 @@ export default function Home() {
             Blocked bike lane? Close call? One button, no typing, no menus
             — it works one-handed and with gloves on.
           </Card>
-          <Card title="Earn points for new ground">
-            You score the most for streets nobody has mapped yet, and keep
-            earning for coming back to check on them.{' '}
+          <Card title="Earn points for every ride">
+            You score the most for streets nobody has mapped yet. Your
+            daily route earns more the longer you keep riding it, and
+            reports earn points too.{' '}
             <Link href="/score" className="text-accent hover:underline">
               See how scoring works
             </Link>

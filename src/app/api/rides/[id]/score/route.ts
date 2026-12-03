@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '@/db';
-import { rides, scoreEvents } from '@/db/schema';
+import { reportScoreEvents, rides, scoreEvents } from '@/db/schema';
 import { getRequestUserId } from '@/lib/request-auth';
 
 export const runtime = 'nodejs';
@@ -10,7 +10,10 @@ export const dynamic = 'force-dynamic';
 // Per-ride score lookup. See bumpyride/docs/PER_RIDE_SCORE_WEB_HANDOFF.md.
 //
 // Shape mirrors /api/me/score's `breakdown` exactly so iOS can reuse
-// its existing ScoreBreakdown type.
+// its existing ScoreBreakdown type. `totalPoints` is cell points only
+// (the breakdown sums to it); `reportPoints` / `reportCount` are the
+// ride's scored close calls + logged events, 25 pts each (additive,
+// migration 0025).
 //
 // `eligible: false` covers both pocket-mode rides and rides synced
 // while the user had sharing off — in either case score_events has
@@ -42,24 +45,42 @@ export async function GET(
 
   // Aggregate score_events for this ride. Each row was awarded at
   // sync time with a fixed tier; we just count + sum here.
-  const [row] = await db
-    .select({
-      total: sql<number>`COALESCE(SUM(${scoreEvents.points}), 0)::int`,
-      firstEver: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.points} = 10)::int`,
-      firstForYou: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.points} = 5)::int`,
-      staleRefresh: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.points} = 3)::int`,
-      repeat: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.points} = 1)::int`,
-    })
-    .from(scoreEvents)
-    // Withdrawn rows (sharing turned off) count for nothing.
-    .where(
-      and(eq(scoreEvents.rideUuid, rideUuid), isNull(scoreEvents.withdrawnAt)),
-    );
+  const [[row], [reports]] = await Promise.all([
+    db
+      .select({
+        total: sql<number>`COALESCE(SUM(${scoreEvents.points}), 0)::int`,
+        firstEver: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'first_ever')::int`,
+        firstForYou: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'first_for_you')::int`,
+        staleRefresh: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'refreshed')::int`,
+        homeTurf3: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'home_turf_3')::int`,
+        homeTurf2: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'home_turf_2')::int`,
+        repeat: sql<number>`COUNT(*) FILTER (WHERE ${scoreEvents.tier} = 'repeat')::int`,
+      })
+      .from(scoreEvents)
+      // Withdrawn rows (sharing turned off) count for nothing.
+      .where(
+        and(eq(scoreEvents.rideUuid, rideUuid), isNull(scoreEvents.withdrawnAt)),
+      ),
+    db
+      .select({
+        points: sql<number>`COALESCE(SUM(${reportScoreEvents.points}), 0)::int`,
+        count: sql<number>`COUNT(*)::int`,
+      })
+      .from(reportScoreEvents)
+      .where(
+        and(
+          eq(reportScoreEvents.rideUuid, rideUuid),
+          isNull(reportScoreEvents.withdrawnAt),
+        ),
+      ),
+  ]);
 
   const totalPoints = Number(row?.total ?? 0);
   const firstEver = Number(row?.firstEver ?? 0);
   const firstForYou = Number(row?.firstForYou ?? 0);
   const staleRefresh = Number(row?.staleRefresh ?? 0);
+  const homeTurf3 = Number(row?.homeTurf3 ?? 0);
+  const homeTurf2 = Number(row?.homeTurf2 ?? 0);
   const repeat = Number(row?.repeat ?? 0);
 
   // A ride is "eligible" iff at least one score_event exists for it.
@@ -72,7 +93,16 @@ export async function GET(
     {
       rideId: rideUuid,
       totalPoints,
-      breakdown: { firstEver, firstForYou, staleRefresh, repeat },
+      breakdown: {
+        firstEver,
+        firstForYou,
+        staleRefresh,
+        homeTurf3,
+        homeTurf2,
+        repeat,
+      },
+      reportPoints: Number(reports?.points ?? 0),
+      reportCount: Number(reports?.count ?? 0),
       eligible,
     },
     { headers: { 'Cache-Control': 'private, no-store' } },

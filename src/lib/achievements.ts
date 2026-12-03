@@ -51,15 +51,40 @@ export type MilestoneAchievement = {
 export type RideAchievementStats = {
   distanceMi: number;
   durationMin: number;
-  newCells: number;      // score_events tiers 10 + 5 for the ride
-  ridePoints: number;    // SUM(score_events.points) for the ride
-  revisits: number;      // score_events tiers 1 + 3 for the ride
+  newCells: number;      // score_events first_ever + first_for_you rows
+  ridePoints: number;    // discovery points: cell points, home turf counted as 1
+  revisits: number;      // every other score_events row for the ride
   highBumpSamples: number; // ride points with bumpiness >= 1.5 g
   maxBump: number;       // g
   avgBump: number;       // g
-  closeCalls: number;
-  blockedLanes: number;  // public-eligible blocked-lane other events
+  closeCalls: number;    // close calls that scored (report-scoring.ts)
+  blockedLanes: number;  // public-eligible blocked lanes that scored
 };
+
+// Per-ride cell stats, as select-list aggregates over `score_events se`
+// (filter to one ride's active rows in the caller). Shared by the live
+// path (ride-ingest.ts) and the opt-in backfill below.
+//
+// ride_points feeds Big Haul ("a mountain of discovery points"). Home
+// turf rows count as the 1 point a repeat visit would otherwise earn:
+// the home-turf rate already rewards the commute, and paying Big Haul
+// on top would hand it out for riding the same route every day.
+export const RIDE_CELL_STATS_SQL = `
+  COUNT(*) FILTER (WHERE se.tier IN ('first_ever', 'first_for_you')) AS new_cells,
+  COUNT(*) FILTER (WHERE se.tier NOT IN ('first_ever', 'first_for_you')) AS revisits,
+  COALESCE(SUM(CASE WHEN se.tier IN ('home_turf_2', 'home_turf_3') THEN 1
+                    ELSE se.points END), 0) AS ride_points
+`;
+
+// Per-ride report stats, as select-list aggregates over
+// `report_score_events rse LEFT JOIN other_events o` (joined on
+// source = 'other' + ride + event; filter to one ride's active rows in
+// the caller). Only reports that scored count, so tapping while
+// standing still can't farm Survivor or Lane Scout.
+export const RIDE_REPORT_STATS_SQL = `
+  COUNT(*) FILTER (WHERE rse.source = 'close-call') AS close_calls,
+  COUNT(*) FILTER (WHERE o.is_public_eligible AND o.kind = 'blocked-lane') AS blocked_lanes
+`;
 
 // Threshold for a "high bump" sample, in g. Shared with the backfill
 // SQL in migration 0020.
@@ -457,19 +482,27 @@ export async function backfillUserAchievements(
       r.avg_bumpiness AS avg_bump,
       (SELECT COUNT(*) FROM ride_points rp
         WHERE rp.ride_uuid = r.ride_uuid AND rp.bumpiness >= ${HIGH_BUMP_G}) AS high_bump,
-      (SELECT COUNT(*) FROM close_call_events c WHERE c.ride_uuid = r.ride_uuid) AS close_calls,
-      (SELECT COUNT(*) FROM other_events o
-        WHERE o.ride_uuid = r.ride_uuid AND o.is_public_eligible AND o.kind = 'blocked-lane') AS blocked_lanes,
-      COALESCE((SELECT COUNT(*) FROM score_events se
-        WHERE se.ride_uuid = r.ride_uuid AND se.withdrawn_at IS NULL
-          AND se.points IN (10, 5)), 0) AS new_cells,
-      COALESCE((SELECT COUNT(*) FROM score_events se
-        WHERE se.ride_uuid = r.ride_uuid AND se.withdrawn_at IS NULL
-          AND se.points IN (1, 3)), 0) AS revisits,
-      COALESCE((SELECT SUM(se.points) FROM score_events se
-        WHERE se.ride_uuid = r.ride_uuid AND se.withdrawn_at IS NULL), 0) AS ride_points
+      rs.close_calls,
+      rs.blocked_lanes,
+      cs.new_cells,
+      cs.revisits,
+      cs.ride_points
     FROM rides r
     JOIN users u ON u.id = r.user_id
+    CROSS JOIN LATERAL (
+      SELECT ${RIDE_CELL_STATS_SQL}
+        FROM score_events se
+       WHERE se.ride_uuid = r.ride_uuid AND se.withdrawn_at IS NULL
+    ) cs
+    CROSS JOIN LATERAL (
+      SELECT ${RIDE_REPORT_STATS_SQL}
+        FROM report_score_events rse
+        LEFT JOIN other_events o
+          ON rse.source = 'other'
+         AND o.ride_uuid = rse.ride_uuid
+         AND o.event_uuid = rse.event_uuid
+       WHERE rse.ride_uuid = r.ride_uuid AND rse.withdrawn_at IS NULL
+    ) rs
     WHERE r.user_id = $1
       AND u.share_to_public_map = TRUE
       AND r.pocket_mode IS DISTINCT FROM TRUE

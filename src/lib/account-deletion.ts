@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
 import { pool } from '@/db';
 import { CELL_LAT_DEG, CELL_LON_DEG } from '@/lib/bump-grid';
+import { clearUserRoutes } from '@/lib/routes';
 
 // Primitives shared by /api/me/clear-data and /api/me/delete-account.
 //
@@ -203,6 +204,9 @@ export async function clearUserData(
       };
     }
     await resetCalibration(client, userId);
+    // Routes are private (home / work endpoints): always deleted, never
+    // reassigned with the rides on the keep-public path.
+    await clearUserRoutes(client, userId);
     await client.query('COMMIT');
     return outcome;
   } catch (err) {

@@ -3,10 +3,10 @@
 import Link from 'next/link';
 import { useState } from 'react';
 
-// Ride-by-ride comparison for a route: four small multiples sharing one
+// Ride-by-ride comparison for a route: five small multiples sharing one
 // x order (rides, oldest first), each on its own axis from zero. The
 // measures have different units, so they never share a scale. Hovering
-// or focusing a ride highlights it in all four and fills the readout;
+// or focusing a ride highlights it in all five and fills the readout;
 // every value is also in the table below the chart.
 
 export type ChartRide = {
@@ -15,11 +15,12 @@ export type ChartRide = {
   points: number;
   bump: number;    // g
   minutes: number;
+  brakes: number;
   reports: number;
 };
 
 type Metric = {
-  key: 'points' | 'bump' | 'minutes' | 'reports';
+  key: 'points' | 'bump' | 'minutes' | 'brakes' | 'reports';
   title: string;
   note?: string;
   fmt: (v: number) => string;
@@ -29,7 +30,8 @@ const METRICS: Metric[] = [
   { key: 'points', title: 'Points', fmt: (v) => `${v.toLocaleString()} pts` },
   { key: 'bump', title: 'Average bumpiness', note: 'lower is smoother', fmt: (v) => `${v.toFixed(2)} g` },
   { key: 'minutes', title: 'Time', fmt: (v) => `${Math.round(v)} min` },
-  { key: 'reports', title: 'Reports', fmt: (v) => `${v} report${v === 1 ? '' : 's'}` },
+  { key: 'brakes', title: 'Hard brakes', fmt: (v) => `${v} hard brake${v === 1 ? '' : 's'}` },
+  { key: 'reports', title: 'Reports', note: 'close calls and logged events', fmt: (v) => `${v} report${v === 1 ? '' : 's'}` },
 ];
 
 export function RouteRideChart({ rides }: { rides: ChartRide[] }) {

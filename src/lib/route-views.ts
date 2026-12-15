@@ -1,8 +1,8 @@
 import { pool } from '@/db';
-import { loadRideScores } from '@/lib/ride-scores';
 
-// Read-side queries for the website's route pages. Routes are private:
-// every query here is scoped to the signed-in user.
+// Read-side queries for the website's route list. Routes are private:
+// every query here is scoped to the signed-in user. The route page's
+// statistics are in route-stats.ts.
 
 export type RouteSummary = {
   id: string;
@@ -62,84 +62,6 @@ export async function countRidesOffRoute(userId: string): Promise<number> {
     [userId],
   );
   return Number(res.rows[0]?.n ?? 0);
-}
-
-export type RouteRide = {
-  rideUuid: string;
-  title: string;
-  startedAt: Date;
-  durationSec: number;
-  distanceM: number;
-  avgBumpiness: number;
-  points: number;       // cells + scored reports, what the ride earned
-  reports: number;      // close calls + logged events recorded
-};
-
-export type RouteDetail = {
-  id: string;
-  name: string;
-  createdAt: string;
-  listed: number;
-  rides: RouteRide[];   // oldest first
-};
-
-/** One route with its synced rides, or null if it isn't the user's. */
-export async function loadRouteDetail(
-  userId: string,
-  routeId: string,
-): Promise<RouteDetail | null> {
-  const route = await pool.query<{ id: string; name: string; created_at: string; listed: number }>(
-    `SELECT id, name, doc->>'createdAt' AS created_at,
-            jsonb_array_length(doc->'rideIDs') AS listed
-       FROM routes WHERE user_id = $1 AND id = $2`,
-    [userId, routeId],
-  );
-  const r = route.rows[0];
-  if (!r) return null;
-
-  const rides = await pool.query<{
-    ride_uuid: string;
-    title: string;
-    started_at: Date;
-    duration_sec: number;
-    distance_m: number;
-    avg_bumpiness: number;
-    reports: string;
-  }>(
-    `SELECT rd.ride_uuid, rd.title, rd.started_at,
-            EXTRACT(EPOCH FROM (rd.ended_at - rd.started_at))::float8 AS duration_sec,
-            rd.distance_m, rd.avg_bumpiness,
-            (SELECT COUNT(*) FROM close_call_events c WHERE c.ride_uuid = rd.ride_uuid)
-          + (SELECT COUNT(*) FROM other_events o WHERE o.ride_uuid = rd.ride_uuid) AS reports
-       FROM route_rides rr
-       JOIN rides rd ON rd.ride_uuid = rr.ride_uuid AND rd.user_id = rr.user_id
-      WHERE rr.user_id = $1 AND rr.route_id = $2
-      ORDER BY rd.started_at`,
-    [userId, routeId],
-  );
-  const scores = await loadRideScores(
-    userId,
-    rides.rows.map((x) => x.ride_uuid),
-  );
-  return {
-    id: r.id,
-    name: r.name,
-    createdAt: r.created_at,
-    listed: Number(r.listed),
-    rides: rides.rows.map((x) => {
-      const s = scores.get(x.ride_uuid);
-      return {
-        rideUuid: x.ride_uuid,
-        title: x.title,
-        startedAt: x.started_at,
-        durationSec: Number(x.duration_sec),
-        distanceM: Number(x.distance_m),
-        avgBumpiness: Number(x.avg_bumpiness),
-        points: s ? s.totalPoints + s.reportPoints : 0,
-        reports: Number(x.reports),
-      };
-    }),
-  };
 }
 
 /** The route a ride is on, if any. */

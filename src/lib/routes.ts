@@ -164,6 +164,12 @@ export async function replaceRoutes(
         );
       }
     }
+    // Drop cached profiles of routes that no longer exist.
+    await client.query(
+      `DELETE FROM route_profile_cache
+        WHERE user_id = $1 AND NOT (route_id = ANY($2::uuid[]))`,
+      [userId, routes.map((r) => r.id)],
+    );
     const next = await client.query<{ version: string }>(
       `UPDATE route_sets SET version = version + 1, updated_at = now()
         WHERE user_id = $1 RETURNING version`,
@@ -193,6 +199,8 @@ async function deleteRoutesIn(client: PoolClient, userId: string): Promise<void>
 export async function clearUserRoutes(client: PoolClient, userId: string): Promise<void> {
   await deleteRoutesIn(client, userId);
   await client.query('DELETE FROM route_sets WHERE user_id = $1', [userId]);
+  // The cached profile holds the route's track.
+  await client.query('DELETE FROM route_profile_cache WHERE user_id = $1', [userId]);
 }
 
 /** Parse an If-Match / If-None-Match value into a version, if it is one. */

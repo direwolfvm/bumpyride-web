@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
+import { DIRECTION_COLORS } from './event-style';
 
 // Ride-by-ride comparison for a route: five small multiples sharing one
 // x order (rides, oldest first), each on its own axis from zero. The
@@ -17,6 +18,7 @@ export type ChartRide = {
   minutes: number;
   brakes: number;
   reports: number;
+  series?: number; // pair only: which direction, an index into seriesLabels
 };
 
 type Metric = {
@@ -34,17 +36,38 @@ const METRICS: Metric[] = [
   { key: 'reports', title: 'Reports', note: 'close calls and logged events', fmt: (v) => `${v} report${v === 1 ? '' : 's'}` },
 ];
 
-export function RouteRideChart({ rides }: { rides: ChartRide[] }) {
+export function RouteRideChart({
+  rides,
+  seriesLabels,
+}: {
+  rides: ChartRide[];
+  // Pair only: one colour per direction, named in a legend. A single
+  // route has one series and needs neither.
+  seriesLabels?: string[];
+}) {
   const [active, setActive] = useState<number | null>(null);
   const shown = active ?? rides.length - 1;
   const r = rides[shown];
 
   return (
     <div onMouseLeave={() => setActive(null)}>
+      {seriesLabels && (
+        <ul className="mb-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-text-muted" aria-label="Directions">
+          {seriesLabels.map((label, i) => (
+            <li key={label} className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-2.5 w-2.5 rounded-sm" style={{ background: DIRECTION_COLORS[i] }} />
+              {label}
+            </li>
+          ))}
+        </ul>
+      )}
       <p className="min-h-5 text-xs text-text-muted" aria-live="polite">
         {r && (
           <>
             <span className="font-medium text-text">{r.label}</span>
+            {seriesLabels && r.series !== undefined && (
+              <span> · {seriesLabels[r.series]}</span>
+            )}
             {active === null && <span className="text-text-dim"> (latest)</span>}
             {' · '}
             {METRICS.map((m) => m.fmt(r[m.key])).join(' · ')}
@@ -72,15 +95,15 @@ export function RouteRideChart({ rides }: { rides: ChartRide[] }) {
                     <Link
                       key={x.id}
                       href={`/rides/${x.id}`}
-                      aria-label={`${x.label}: ${m.fmt(x[m.key])}`}
+                      aria-label={`${x.label}${seriesLabels && x.series !== undefined ? `, ${seriesLabels[x.series]}` : ''}: ${m.fmt(x[m.key])}`}
                       onMouseEnter={() => setActive(i)}
                       onFocus={() => setActive(i)}
                       onBlur={() => setActive(null)}
                       className="flex h-full min-w-[2px] max-w-[24px] flex-1 items-end outline-none focus-visible:ring-2 focus-visible:ring-accent"
                     >
                       <span
-                        className={`block w-full rounded-t-[4px] bg-accent-strong transition-opacity ${dim ? 'opacity-40' : ''}`}
-                        style={{ height: `${h}%` }}
+                        className={`block w-full rounded-t-[4px] transition-opacity ${dim ? 'opacity-40' : ''}`}
+                        style={{ height: `${h}%`, background: DIRECTION_COLORS[seriesLabels ? (x.series ?? 0) : 0] }}
                       />
                     </Link>
                   );

@@ -5,7 +5,7 @@ import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { basemapStyleForCurrentTheme } from '@/lib/map-style';
 import type { RouteAlong } from '@/lib/route-stats';
-import { eventColor, miles, rideWord } from './event-style';
+import { eventColor, inSentence, miles, rideWord } from './event-style';
 
 // The route on a map: the line coloured by average bumpiness (the same
 // colour stops as a single ride's map), and one circle per stretch for
@@ -156,7 +156,7 @@ export function AlongMap({
             geometry: { type: 'Point', coordinates: [bins[i].lon, bins[i].lat] },
             properties: {
               rides,
-              text: `Mile ${miles(bins[i].atM + binM / 2)}: ${ev.label.toLowerCase()} on ${rideWord(rides)}`,
+              text: `Mile ${miles(bins[i].atM + binM / 2)}: ${inSentence(ev.key, ev.label)} on ${rideWord(rides)}`,
             },
           });
         });

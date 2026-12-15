@@ -4,13 +4,20 @@ import { useMemo, useState } from 'react';
 import type { RouteAlong } from '@/lib/route-stats';
 import { AlongChart } from './AlongChart';
 import { AlongMap, type MapFocus } from './AlongMap';
-import { eventColor, miles, rideWord, shownByDefault } from './event-style';
+import { eventColor, inSentence, miles, rideWord, shownByDefault } from './event-style';
 
 // "Where on the route": the chart, the map and the hotspot list, kept
 // in step. Moving along the chart moves a dot on the map; picking a
 // hotspot flies the map there and puts the chart's crosshair on it.
 
-export function RouteExplorer({ along }: { along: RouteAlong }) {
+export function RouteExplorer({
+  along,
+  directionNames,
+}: {
+  along: RouteAlong;
+  // Pair only: route id -> short name of that direction.
+  directionNames?: Record<string, string>;
+}) {
   const [active, setActive] = useState<number | null>(null);
   const [focus, setFocus] = useState<MapFocus | null>(null);
   const kinds = useMemo(
@@ -36,7 +43,7 @@ export function RouteExplorer({ along }: { along: RouteAlong }) {
   return (
     <div>
       <div className="rounded-lg border border-border bg-surface p-4">
-        <AlongChart along={along} active={active} onActive={setActive} />
+        <AlongChart along={along} active={active} onActive={setActive} directionNames={directionNames} />
       </div>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-[minmax(0,1fr)_17rem]">
@@ -91,15 +98,24 @@ export function RouteExplorer({ along }: { along: RouteAlong }) {
                           setFocus({
                             lat: h.lat,
                             lon: h.lon,
-                            text: `Mile ${miles(h.atM)}: ${h.label.toLowerCase()} on ${h.rides} of ${rideWord(h.ridesCounted)}`,
+                            text: `Mile ${miles(h.atM)}: ${inSentence(h.key, h.label)} on ${h.rides} of ${rideWord(h.ridesCounted)}`,
                           });
                         }}
-                        className="flex w-full items-baseline justify-between gap-3 rounded px-1.5 py-1 text-left text-sm hover:bg-surface-2"
+                        className="block w-full rounded px-1.5 py-1 text-left text-sm hover:bg-surface-2"
                       >
-                        <span className="text-accent">Mile {miles(h.atM)}</span>
-                        <span className="tabular-nums text-text-muted">
-                          {h.rides} of {rideWord(h.ridesCounted)}
+                        <span className="flex items-baseline justify-between gap-3">
+                          <span className="text-accent">Mile {miles(h.atM)}</span>
+                          <span className="tabular-nums text-text-muted">
+                            {h.rides} of {rideWord(h.ridesCounted)}
+                          </span>
                         </span>
+                        {directionNames && h.byRoute && (
+                          <span className="block text-right text-xs tabular-nums text-text-dim">
+                            {h.byRoute
+                              .map((d) => `${d.rides} ${directionNames[d.routeId] ?? ''}`)
+                              .join(' · ')}
+                          </span>
+                        )}
                       </button>
                     </li>
                   ))}

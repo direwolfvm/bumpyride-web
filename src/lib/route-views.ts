@@ -12,6 +12,8 @@ export type RouteSummary = {
   lastRiddenAt: Date | null;
   avgDurationSec: number | null;
   avgDistanceM: number | null;
+  createdAt: string;
+  pairedRouteId: string | null; // as sent; the caller checks it is mutual
 };
 
 /** The user's routes, busiest first (as the app lists them). */
@@ -24,8 +26,12 @@ export async function listRoutes(userId: string): Promise<RouteSummary[]> {
     last_ridden_at: Date | null;
     avg_sec: number | null;
     avg_m: number | null;
+    created_at: string | null;
+    paired: string | null;
   }>(
     `SELECT ro.id, ro.name,
+            ro.doc->>'createdAt' AS created_at,
+            ro.doc->>'pairedRouteID' AS paired,
             jsonb_array_length(ro.doc->'rideIDs') AS listed,
             COUNT(r.ride_uuid) AS synced,
             MAX(r.started_at) AS last_ridden_at,
@@ -47,6 +53,8 @@ export async function listRoutes(userId: string): Promise<RouteSummary[]> {
     lastRiddenAt: r.last_ridden_at,
     avgDurationSec: r.avg_sec,
     avgDistanceM: r.avg_m,
+    createdAt: r.created_at ?? '',
+    pairedRouteId: r.paired ? r.paired.toLowerCase() : null,
   }));
 }
 

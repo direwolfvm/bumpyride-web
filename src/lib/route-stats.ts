@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { pool } from '@/db';
 import { CELL_LAT_DEG, CELL_LON_DEG } from '@/lib/bump-grid';
-import { loadRideScores } from '@/lib/ride-scores';
+import { loadRideScores, type RideScore } from '@/lib/ride-scores';
 
 // Statistics for one route: what a typical ride on it is like, how
 // often each kind of event happens, and WHERE along the route the rough
@@ -18,11 +18,19 @@ import { loadRideScores } from '@/lib/ride-scores';
 //                   profile, which reads every GPS point of up to
 //                   PROFILE_SAMPLE_RIDES rides and is cached
 //                   (route_profile_cache, migration 0029).
+//
+// PAIRS (iOS 2.4 T4): two routes that are the same trip in opposite
+// directions can be worked out as one. loadPairCore covers both routes'
+// rides and adds, to the same shape, each direction's own figures
+// (`directions`, `byRoute`). Positions are measured along the older
+// route's line; what the other direction does on streets that line
+// doesn't use is counted in `along.unplaced` rather than dropped.
 
 export const STATS_VERSION = 1;
 
-// The bumpiness profile uses the latest N rides: it bounds the cost,
-// and pavement changes, so recent rides describe the road as it is.
+// The bumpiness profile uses the latest N rides (of each direction, for
+// a pair): it bounds the cost, and pavement changes, so recent rides
+// describe the road as it is.
 export const PROFILE_SAMPLE_RIDES = 30;
 const PROFILE_VERSION = 1;        // bump to invalidate every cached profile
 const TRACK_SPACING_M = 8;        // reference track point spacing
@@ -48,6 +56,15 @@ export type RouteRideStat = {
   closeCalls: number;
   blockedLanes: number;
   otherReports: number;  // every other logged event
+  routeId?: string;      // pair only: which direction the ride is on
+};
+
+/** One direction's share of a pair's figure. */
+export type EventByRoute = {
+  routeId: string;
+  total: number;
+  ridesWith: number;
+  ridesCounted: number;
 };
 
 export type EventSummary = {
@@ -61,6 +78,7 @@ export type EventSummary = {
   share: number | null;  // ridesWith / ridesCounted
   breakdown: Array<{ label: string; count: number }>;
   excluded?: number;     // hard brakes tagged as false triggers
+  byRoute?: EventByRoute[]; // pair only, in `directions` order
 };
 
 export type AlongBin = {
@@ -69,6 +87,10 @@ export type AlongBin = {
   rides: number;              // sampled rides contributing
   lat: number;
   lon: number;
+  // Pair only, in `directions` order: each direction's own value. The
+  // two ride opposite sides of the street, which mostly agree and
+  // sometimes don't.
+  byRoute?: Array<{ routeId: string; bumpiness: number | null; rides: number }>;
 };
 
 export type AlongEvents = {
@@ -88,6 +110,7 @@ export type Hotspot = {
   rides: number;
   events: number;
   ridesCounted: number;
+  byRoute?: Array<{ routeId: string; rides: number; events: number }>; // pair only
 };
 
 export type RouteAlong = {
@@ -97,10 +120,43 @@ export type RouteAlong = {
   bins: AlongBin[];
   events: AlongEvents[];
   hotspots: Hotspot[];
+  // Pair only.
+  axisRouteId?: string;       // the route distance is measured along
+  // Events too far from that line to place on it: streets only one
+  // direction uses.
+  unplaced?: Array<{ key: string; routeId: string; events: number }>;
+};
+
+export type RouteTypical = {
+  durationSec: {
+    median: number;
+    fastest: number;
+    slowest: number;
+    p10: number;
+    p90: number;
+  } | null;
+  distanceM: number | null;
+  speedMps: number | null;        // total distance / total time, stops included
+  // The middle ride's own average speed. Unlike speedMps it isn't
+  // dragged down by the odd ride with a long stop, so it agrees with
+  // durationSec.median.
+  medianSpeedMps: number | null;
+  avgBumpiness: number | null;
+  bumpinessRides: number;         // mounted rides behind avgBumpiness
+  pointsPerRide: number | null;
+  scoredRides: number;
+};
+
+export type RouteDirection = {
+  route: { id: string; name: string; ridesListed: number; ridesSynced: number };
+  typical: RouteTypical;
 };
 
 export type RouteStats = {
   statsVersion: number;
+  // Pair only: `scope` is absent for a single route.
+  scope?: 'pair';
+  directions?: RouteDirection[]; // older route first; [0] is the axis
   route: {
     id: string;
     name: string;
@@ -109,21 +165,7 @@ export type RouteStats = {
     firstRideAt: string | null;
     lastRideAt: string | null;
   };
-  typical: {
-    durationSec: {
-      median: number;
-      fastest: number;
-      slowest: number;
-      p10: number;
-      p90: number;
-    } | null;
-    distanceM: number | null;
-    speedMps: number | null;        // total distance / total time, stops included
-    avgBumpiness: number | null;
-    bumpinessRides: number;         // mounted rides behind avgBumpiness
-    pointsPerRide: number | null;
-    scoredRides: number;
-  };
+  typical: RouteTypical;
   totals: { distanceM: number; durationSec: number; points: number };
   events: EventSummary[];
   along: RouteAlong | null;
@@ -132,6 +174,7 @@ export type RouteStats = {
 
 type RideRow = {
   id: string;
+  routeId: string;
   title: string;
   startedAt: Date;
   updatedAt: Date;
@@ -152,11 +195,31 @@ type RawEvent = {
   tag: string | null;
 };
 
+type EventRow = {
+  src: string;
+  ride_uuid: string;
+  latitude: number;
+  longitude: number;
+  tag: string | null;
+  kind: string | null;
+  is_custom: boolean | null;
+};
+
+type RouteInfo = {
+  id: string;
+  name: string;
+  listed: number;
+  createdAt: string;
+  pairedRouteId: string | null;
+};
+
 export type RouteCore = {
   stats: Omit<RouteStats, 'along'>;
   // Kept for buildAlong; not part of the public shape.
   rideRows: RideRow[];
   rawEvents: RawEvent[];
+  // The routes covered: one, or a pair's two with the axis first.
+  routeIds: string[];
 };
 
 // ---------------------------------------------------------------- helpers
@@ -238,24 +301,67 @@ class TrackIndex {
 
 // ---------------------------------------------------------------- core
 
-/**
- * The cheap half: the route's rides, their scores, and every event on
- * them. Returns null when the route isn't the user's.
- */
-export async function loadRouteCore(
-  userId: string,
-  routeId: string,
-): Promise<RouteCore | null> {
-  const route = await pool.query<{ id: string; name: string; listed: number }>(
-    `SELECT id, name, jsonb_array_length(doc->'rideIDs') AS listed
+async function findRoute(userId: string, routeId: string): Promise<RouteInfo | null> {
+  const res = await pool.query<{
+    id: string;
+    name: string;
+    listed: number;
+    created_at: string | null;
+    paired: string | null;
+  }>(
+    `SELECT id, name, jsonb_array_length(doc->'rideIDs') AS listed,
+            doc->>'createdAt' AS created_at, doc->>'pairedRouteID' AS paired
        FROM routes WHERE user_id = $1 AND id = $2`,
     [userId, routeId],
   );
-  const r = route.rows[0];
+  const r = res.rows[0];
   if (!r) return null;
+  return {
+    id: r.id,
+    name: r.name,
+    listed: Number(r.listed),
+    createdAt: r.created_at ?? '',
+    pairedRouteId: r.paired && UUID_RE.test(r.paired) ? r.paired.toLowerCase() : null,
+  };
+}
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * A route's partner, when the two name each other. The link is checked
+ * on every sync, but a one-sided link stored before that check existed
+ * is not a pair.
+ */
+export async function findPartner(
+  userId: string,
+  routeId: string,
+): Promise<{ route: RouteInfo; partner: RouteInfo } | null> {
+  const route = await findRoute(userId, routeId);
+  if (!route?.pairedRouteId || route.pairedRouteId === route.id) return null;
+  const partner = await findRoute(userId, route.pairedRouteId);
+  if (!partner || partner.pairedRouteId !== route.id) return null;
+  return { route, partner };
+}
+
+/**
+ * Where a pair is shown, the older route comes first (createdAt, then
+ * id as an uppercase string), the same order the app uses.
+ */
+export function pairOrder<T extends { id: string; createdAt: string }>(a: T, b: T): [T, T] {
+  const ta = Date.parse(a.createdAt);
+  const tb = Date.parse(b.createdAt);
+  if (ta !== tb && Number.isFinite(ta) && Number.isFinite(tb)) return ta < tb ? [a, b] : [b, a];
+  return a.id.toUpperCase() <= b.id.toUpperCase() ? [a, b] : [b, a];
+}
+
+/** Rides and events of the given routes. Scoped to the owner. */
+async function loadRidesAndEvents(
+  userId: string,
+  routeIds: readonly string[],
+): Promise<{ rideRows: RideRow[]; eventRows: EventRow[] }> {
   const [rideRes, eventRes] = await Promise.all([
     pool.query<{
+      route_id: string;
       ride_uuid: string;
       title: string;
       started_at: Date;
@@ -268,32 +374,24 @@ export async function loadRouteCore(
       close_calls_supported: boolean;
       other_events_supported: boolean;
     }>(
-      `SELECT rd.ride_uuid, rd.title, rd.started_at, rd.updated_at,
+      `SELECT rr.route_id, rd.ride_uuid, rd.title, rd.started_at, rd.updated_at,
               EXTRACT(EPOCH FROM (rd.ended_at - rd.started_at))::float8 AS duration_sec,
               rd.distance_m, rd.avg_bumpiness, rd.pocket_mode,
               rd.brake_events_processed, rd.close_calls_supported, rd.other_events_supported
          FROM route_rides rr
          JOIN rides rd ON rd.ride_uuid = rr.ride_uuid AND rd.user_id = rr.user_id
-        WHERE rr.user_id = $1 AND rr.route_id = $2
+        WHERE rr.user_id = $1 AND rr.route_id = ANY($2::uuid[])
         ORDER BY rd.started_at, rd.ride_uuid`,
-      [userId, routeId],
+      [userId, routeIds],
     ),
     // One pass over the three event tables. The join to rides on
     // user_id is the privacy boundary (see the note at the top).
-    pool.query<{
-      src: string;
-      ride_uuid: string;
-      latitude: number;
-      longitude: number;
-      tag: string | null;
-      kind: string | null;
-      is_custom: boolean | null;
-    }>(
+    pool.query<EventRow>(
       `WITH mine AS (
          SELECT rd.ride_uuid
            FROM route_rides rr
            JOIN rides rd ON rd.ride_uuid = rr.ride_uuid AND rd.user_id = rr.user_id
-          WHERE rr.user_id = $1 AND rr.route_id = $2
+          WHERE rr.user_id = $1 AND rr.route_id = ANY($2::uuid[])
        )
        SELECT 'brake' AS src, b.ride_uuid, b.latitude, b.longitude,
               b.category AS tag, NULL::text AS kind, NULL::boolean AS is_custom
@@ -306,24 +404,49 @@ export async function loadRouteCore(
        SELECT 'other', o.ride_uuid, o.latitude, o.longitude,
               NULL, o.kind, o.is_custom
          FROM other_events o JOIN mine USING (ride_uuid)`,
-      [userId, routeId],
+      [userId, routeIds],
     ),
   ]);
+  return {
+    rideRows: rideRes.rows.map((x) => ({
+      id: x.ride_uuid,
+      routeId: x.route_id,
+      title: x.title,
+      startedAt: x.started_at,
+      updatedAt: x.updated_at,
+      durationSec: Number(x.duration_sec),
+      distanceM: Number(x.distance_m),
+      avgBumpiness: Number(x.avg_bumpiness),
+      pocketMode: x.pocket_mode,
+      brakesProcessed: x.brake_events_processed,
+      closeCallsSupported: x.close_calls_supported,
+      otherEventsSupported: x.other_events_supported,
+    })),
+    eventRows: eventRes.rows,
+  };
+}
 
-  const rideRows: RideRow[] = rideRes.rows.map((x) => ({
-    id: x.ride_uuid,
-    title: x.title,
-    startedAt: x.started_at,
-    updatedAt: x.updated_at,
-    durationSec: Number(x.duration_sec),
-    distanceM: Number(x.distance_m),
-    avgBumpiness: Number(x.avg_bumpiness),
-    pocketMode: x.pocket_mode,
-    brakesProcessed: x.brake_events_processed,
-    closeCallsSupported: x.close_calls_supported,
-    otherEventsSupported: x.other_events_supported,
-  }));
-  const scores = await loadRideScores(userId, rideRows.map((x) => x.id));
+type Summary = {
+  typical: RouteTypical;
+  totals: { distanceM: number; durationSec: number; points: number };
+  events: EventSummary[];
+  rides: RouteRideStat[];
+  rawEvents: RawEvent[];
+  first: string | null;
+  last: string | null;
+};
+
+/**
+ * Everything that can be said about a set of rides (oldest first) from
+ * the rides, their scores and their events. Used for a route, for a
+ * pair's two routes together, and for each direction of a pair.
+ */
+function summarize(
+  rideRows: readonly RideRow[],
+  allEvents: readonly EventRow[],
+  scores: ReadonlyMap<string, RideScore>,
+): Summary {
+  const mine = new Set(rideRows.map((x) => x.id));
 
   // ---- events: summaries per kind, and the raw positions for buildAlong
   type Acc = {
@@ -359,7 +482,8 @@ export async function loadRouteCore(
     return c;
   };
 
-  for (const e of eventRes.rows) {
+  for (const e of allEvents) {
+    if (!mine.has(e.ride_uuid)) continue;
     let a: Acc;
     let tagLabel: string | null = null;
     if (e.src === 'brake') {
@@ -450,48 +574,153 @@ export async function loadRouteCore(
   const totalPoints = rides.reduce((s, x) => s + x.points, 0);
   const scoredRides = rideRows.filter((x) => scores.get(x.id)?.eligible).length;
   const durations = rideRows.map((x) => x.durationSec).sort((a, b) => a - b);
+  const speeds = rideRows
+    .filter((x) => x.durationSec > 0)
+    .map((x) => x.distanceM / x.durationSec)
+    .sort((a, b) => a - b);
   // Pocket-mode bumpiness is filtered, so it isn't comparable; use
   // mounted rides when there are any.
   const mounted = rideRows.filter((x) => x.pocketMode !== true);
   const bumpRides = mounted.length > 0 ? mounted : rideRows;
 
   return {
-    rideRows,
     rawEvents,
+    events,
+    rides,
+    first: n > 0 ? rideRows[0].startedAt.toISOString() : null,
+    last: n > 0 ? rideRows[n - 1].startedAt.toISOString() : null,
+    typical: {
+      durationSec:
+        n > 0
+          ? {
+              median: quantile(durations, 0.5),
+              fastest: durations[0],
+              slowest: durations[n - 1],
+              p10: quantile(durations, 0.1),
+              p90: quantile(durations, 0.9),
+            }
+          : null,
+      distanceM: n > 0 ? totalM / n : null,
+      speedMps: totalSec > 0 ? totalM / totalSec : null,
+      medianSpeedMps: speeds.length > 0 ? quantile(speeds, 0.5) : null,
+      avgBumpiness:
+        bumpRides.length > 0
+          ? bumpRides.reduce((s, x) => s + x.avgBumpiness, 0) / bumpRides.length
+          : null,
+      bumpinessRides: bumpRides.length,
+      pointsPerRide: scoredRides > 0 ? totalPoints / scoredRides : null,
+      scoredRides,
+    },
+    totals: { distanceM: totalM, durationSec: totalSec, points: totalPoints },
+  };
+}
+
+/**
+ * The cheap half for one route: its rides, their scores, and every
+ * event on them. Returns null when the route isn't the user's.
+ */
+export async function loadRouteCore(
+  userId: string,
+  routeId: string,
+): Promise<RouteCore | null> {
+  const r = await findRoute(userId, routeId);
+  if (!r) return null;
+  const { rideRows, eventRows } = await loadRidesAndEvents(userId, [r.id]);
+  const scores = await loadRideScores(userId, rideRows.map((x) => x.id));
+  const s = summarize(rideRows, eventRows, scores);
+  return {
+    rideRows,
+    rawEvents: s.rawEvents,
+    routeIds: [r.id],
     stats: {
       statsVersion: STATS_VERSION,
       route: {
         id: r.id,
         name: r.name,
-        ridesListed: Number(r.listed),
-        ridesSynced: n,
-        firstRideAt: n > 0 ? rideRows[0].startedAt.toISOString() : null,
-        lastRideAt: n > 0 ? rideRows[n - 1].startedAt.toISOString() : null,
+        ridesListed: r.listed,
+        ridesSynced: rideRows.length,
+        firstRideAt: s.first,
+        lastRideAt: s.last,
       },
-      typical: {
-        durationSec:
-          n > 0
-            ? {
-                median: quantile(durations, 0.5),
-                fastest: durations[0],
-                slowest: durations[n - 1],
-                p10: quantile(durations, 0.1),
-                p90: quantile(durations, 0.9),
-              }
-            : null,
-        distanceM: n > 0 ? totalM / n : null,
-        speedMps: totalSec > 0 ? totalM / totalSec : null,
-        avgBumpiness:
-          bumpRides.length > 0
-            ? bumpRides.reduce((s, x) => s + x.avgBumpiness, 0) / bumpRides.length
-            : null,
-        bumpinessRides: bumpRides.length,
-        pointsPerRide: scoredRides > 0 ? totalPoints / scoredRides : null,
-        scoredRides,
+      typical: s.typical,
+      totals: s.totals,
+      events: s.events,
+      rides: s.rides,
+    },
+  };
+}
+
+/**
+ * The cheap half for a pair: both routes' rides as one, plus each
+ * direction's own figures. `routeId` is either route of the pair; the
+ * answer is the same for both. Null when the route isn't the user's or
+ * isn't paired.
+ */
+export async function loadPairCore(
+  userId: string,
+  routeId: string,
+): Promise<RouteCore | null> {
+  const found = await findPartner(userId, routeId);
+  if (!found) return null;
+  const dirs = pairOrder(found.route, found.partner);
+  const ids = dirs.map((d) => d.id);
+  const { rideRows, eventRows } = await loadRidesAndEvents(userId, ids);
+  const scores = await loadRideScores(userId, rideRows.map((x) => x.id));
+
+  const all = summarize(rideRows, eventRows, scores);
+  const each = dirs.map((d) => {
+    const rows = rideRows.filter((x) => x.routeId === d.id);
+    return { info: d, rows, summary: summarize(rows, eventRows, scores) };
+  });
+  const routeOf = new Map(rideRows.map((x) => [x.id, x.routeId]));
+
+  return {
+    rideRows,
+    rawEvents: all.rawEvents,
+    routeIds: ids,
+    stats: {
+      statsVersion: STATS_VERSION,
+      scope: 'pair',
+      directions: each.map((e) => ({
+        route: {
+          id: e.info.id,
+          name: e.info.name,
+          ridesListed: e.info.listed,
+          ridesSynced: e.rows.length,
+        },
+        typical: e.summary.typical,
+      })),
+      route: {
+        id: dirs[0].id,
+        name: dirs[0].name,
+        ridesListed: dirs[0].listed + dirs[1].listed,
+        ridesSynced: rideRows.length,
+        firstRideAt: all.first,
+        lastRideAt: all.last,
       },
-      totals: { distanceM: totalM, durationSec: totalSec, points: totalPoints },
-      events,
-      rides,
+      typical: all.typical,
+      totals: all.totals,
+      events: all.events.map((ev) => ({
+        ...ev,
+        byRoute: each.map((e) => {
+          const own = e.summary.events.find((x) => x.key === ev.key);
+          // A kind one direction never logged still has a denominator.
+          const ridesCounted =
+            own?.ridesCounted ??
+            (ev.key === 'hard-brake'
+              ? e.rows.filter((x) => x.brakesProcessed).length
+              : ev.key === 'close-call'
+                ? e.rows.filter((x) => x.closeCallsSupported).length
+                : e.rows.filter((x) => x.otherEventsSupported).length);
+          return {
+            routeId: e.info.id,
+            total: own?.total ?? 0,
+            ridesWith: own?.ridesWith ?? 0,
+            ridesCounted,
+          };
+        }),
+      })),
+      rides: all.rides.map((x) => ({ ...x, routeId: routeOf.get(x.id) })),
     },
   };
 }
@@ -505,28 +734,33 @@ type Profile = {
   lengthM: number;
   binM: number;
   track: Array<[number, number, number]>; // lat, lon, meters from start
-  bins: Array<{ g: number | null; n: number }>;
+  // `by` (pair only): each direction's own value, in routeIds order.
+  bins: Array<{ g: number | null; n: number; by?: Array<{ g: number | null; n: number }> }>;
 };
 
 /**
- * The bumpiness profile for a route, from cache when its inputs are
- * unchanged. Null when there is nothing to build one from.
+ * The bumpiness profile for a route or a pair, from cache when its
+ * inputs are unchanged. Null when there is nothing to build one from.
  */
-async function loadProfile(
-  userId: string,
-  routeId: string,
-  rideRows: readonly RideRow[],
-): Promise<Profile | null> {
-  const mounted = rideRows.filter((x) => x.pocketMode !== true);
-  const sample = (mounted.length > 0 ? mounted : [...rideRows]).slice(-PROFILE_SAMPLE_RIDES);
-  if (sample.length === 0) return null;
+async function loadProfile(userId: string, core: RouteCore): Promise<Profile | null> {
+  const pair = core.routeIds.length > 1;
+  // The latest rides of each direction, so one can't crowd out the other.
+  const samples = core.routeIds.map((routeId) => {
+    const rows = core.rideRows.filter((x) => x.routeId === routeId);
+    const mounted = rows.filter((x) => x.pocketMode !== true);
+    return (mounted.length > 0 ? mounted : rows).slice(-PROFILE_SAMPLE_RIDES);
+  });
+  // The line to measure along: the first route's rides (the older route
+  // of a pair), unless it has none synced.
+  const pool0 = samples.find((s) => s.length > 0);
+  if (!pool0) return null;
 
   // "Miles from the start" needs one concrete track. Take the sampled
   // ride of the most typical length, so a detour day or a ride cut
   // short doesn't define the route.
-  const byLen = [...sample].sort((a, b) => a.distanceM - b.distanceM);
+  const byLen = [...pool0].sort((a, b) => a.distanceM - b.distanceM);
   const medianLen = byLen[Math.floor(byLen.length / 2)].distanceM;
-  const ref = sample.reduce((best, x) =>
+  const ref = pool0.reduce((best, x) =>
     Math.abs(x.distanceM - medianLen) < Math.abs(best.distanceM - medianLen) ? x : best,
   );
 
@@ -534,38 +768,45 @@ async function loadProfile(
     .update(
       JSON.stringify([
         PROFILE_VERSION,
+        pair ? 'pair' : 'route',
         ref.id,
-        sample.map((x) => [x.id, x.updatedAt.toISOString()]),
+        samples.map((s) => s.map((x) => [x.id, x.updatedAt.toISOString()])),
       ]),
     )
     .digest('hex');
 
+  // Table names are fixed strings, never input.
+  const table = pair ? 'route_pair_profile_cache' : 'route_profile_cache';
+  const axisId = core.routeIds[0];
   const cached = await pool.query<{ profile: Profile }>(
-    `SELECT profile FROM route_profile_cache
+    `SELECT profile FROM ${table}
       WHERE user_id = $1 AND route_id = $2 AND fingerprint = $3`,
-    [userId, routeId, fingerprint],
+    [userId, axisId, fingerprint],
   );
   if (cached.rows[0]) return cached.rows[0].profile;
 
-  const profile = await computeProfile(ref.id, sample.map((x) => x.id));
+  const profile = await computeProfile(ref.id, samples.map((s) => s.map((x) => x.id)));
   if (profile) {
     await pool.query(
-      `INSERT INTO route_profile_cache (user_id, route_id, fingerprint, profile, computed_at)
+      `INSERT INTO ${table} (user_id, route_id, fingerprint, profile, computed_at)
        VALUES ($1, $2, $3, $4, now())
        ON CONFLICT (user_id, route_id) DO UPDATE
          SET fingerprint = EXCLUDED.fingerprint,
              profile = EXCLUDED.profile,
              computed_at = EXCLUDED.computed_at`,
-      [userId, routeId, fingerprint, JSON.stringify(profile)],
+      [userId, axisId, fingerprint, JSON.stringify(profile)],
     );
   }
   return profile;
 }
 
-/** rideIds are already known to be the caller's own rides. */
+/**
+ * `samples` holds one list of ride ids per direction; every id is
+ * already known to be the caller's own ride.
+ */
 async function computeProfile(
   refRideId: string,
-  sampleIds: readonly string[],
+  samples: ReadonlyArray<readonly string[]>,
 ): Promise<Profile | null> {
   const pts = await pool.query<{ latitude: number; longitude: number }>(
     'SELECT latitude, longitude FROM ride_points WHERE ride_uuid = $1 ORDER BY idx',
@@ -591,53 +832,81 @@ async function computeProfile(
 
   const binM = Math.min(500, Math.max(20, lengthM / TARGET_BINS));
   const nBins = Math.max(1, Math.ceil(lengthM / binM));
+  const nDirs = samples.length;
 
   // Mean bumpiness per 20 ft cell: each ride's own mean first, then the
   // mean across rides, so a ride that sat at a light doesn't outweigh
-  // the others there. Moving samples only.
-  const cells = await pool.query<{ ix: number; iy: number; g: number; n: number }>(
-    `WITH per_ride_cell AS (
-       SELECT rp.ride_uuid,
+  // the others there. Moving samples only. Kept apart by direction.
+  const ids: string[] = [];
+  const dirOf: number[] = [];
+  samples.forEach((s, d) => {
+    for (const id of s) {
+      ids.push(id);
+      dirOf.push(d);
+    }
+  });
+  const cells = await pool.query<{ dir: number; ix: number; iy: number; g: number; n: number }>(
+    `WITH sample AS (
+       SELECT * FROM unnest($1::uuid[], $2::int[]) AS s(ride_uuid, dir)
+     ),
+     per_ride_cell AS (
+       SELECT s.dir, rp.ride_uuid,
               floor(rp.longitude / ${CELL_LON_DEG}::float8)::int AS ix,
               floor(rp.latitude  / ${CELL_LAT_DEG}::float8)::int AS iy,
               avg(rp.bumpiness) AS g
-         FROM ride_points rp
-        WHERE rp.ride_uuid = ANY($1::uuid[]) AND rp.speed >= 1
-        GROUP BY 1, 2, 3
+         FROM sample s
+         JOIN ride_points rp ON rp.ride_uuid = s.ride_uuid
+        WHERE rp.speed >= 1
+        GROUP BY 1, 2, 3, 4
      )
-     SELECT ix, iy, avg(g)::float8 AS g, count(*)::int AS n
-       FROM per_ride_cell GROUP BY ix, iy`,
-    [sampleIds],
+     SELECT dir, ix, iy, avg(g)::float8 AS g, count(*)::int AS n
+       FROM per_ride_cell GROUP BY dir, ix, iy`,
+    [ids, dirOf],
   );
 
   const index = new TrackIndex(track);
-  const sum = new Array<number>(nBins).fill(0);
-  const weight = new Array<number>(nBins).fill(0);
-  const most = new Array<number>(nBins).fill(0);
+  const grid = () => Array.from({ length: nDirs }, () => new Array<number>(nBins).fill(0));
+  const sum = grid();
+  const weight = grid();
+  const most = grid();
   for (const c of cells.rows) {
     const lat = (Number(c.iy) + 0.5) * CELL_LAT_DEG;
     const lon = (Number(c.ix) + 0.5) * CELL_LON_DEG;
     const at = index.nearest(lat, lon, CELL_SNAP_M);
     if (at === null) continue;
     const b = Math.min(nBins - 1, Math.floor(at / binM));
+    const d = Number(c.dir);
     const n = Number(c.n);
-    sum[b] += Number(c.g) * n;
-    weight[b] += n;
-    if (n > most[b]) most[b] = n;
+    sum[d][b] += Number(c.g) * n;
+    weight[d][b] += n;
+    if (n > most[d][b]) most[d][b] = n;
   }
 
   const round = (v: number, d: number) => Math.round(v * 10 ** d) / 10 ** d;
+  const dirs = Array.from({ length: nDirs }, (_, d) => d);
   return {
     v: PROFILE_VERSION,
     refRideId,
-    sampleRides: sampleIds.length,
+    sampleRides: ids.length,
     lengthM: round(lengthM, 1),
     binM: round(binM, 2),
     track: track.map(([lat, lon, m]) => [round(lat, 6), round(lon, 6), round(m, 1)]),
-    bins: sum.map((s, i) => ({
-      g: weight[i] > 0 ? round(s / weight[i], 4) : null,
-      n: most[i],
-    })),
+    bins: Array.from({ length: nBins }, (_, i) => {
+      const s = dirs.reduce((t, d) => t + sum[d][i], 0);
+      const w = dirs.reduce((t, d) => t + weight[d][i], 0);
+      return {
+        g: w > 0 ? round(s / w, 4) : null,
+        n: dirs.reduce((t, d) => t + most[d][i], 0),
+        ...(nDirs > 1
+          ? {
+              by: dirs.map((d) => ({
+                g: weight[d][i] > 0 ? round(sum[d][i] / weight[d][i], 4) : null,
+                n: most[d][i],
+              })),
+            }
+          : {}),
+      };
+    }),
   };
 }
 
@@ -646,17 +915,20 @@ async function computeProfile(
 /**
  * The expensive half: where along the route the rough pavement and the
  * events are. Null when no profile can be built (no synced rides, or a
- * track too short to measure).
+ * track too short to measure). For a pair, everything is laid along the
+ * first route's line.
  */
 export async function buildAlong(
   userId: string,
   core: RouteCore,
 ): Promise<RouteAlong | null> {
-  const profile = await loadProfile(userId, core.stats.route.id, core.rideRows);
+  const profile = await loadProfile(userId, core);
   if (!profile) return null;
+  const pair = core.routeIds.length > 1;
   const { track, binM } = profile;
   const nBins = profile.bins.length;
   const index = new TrackIndex(track);
+  const routeOf = new Map(core.rideRows.map((x) => [x.id, x.routeId]));
 
   // Position on the track at a distance from the start.
   const at = (m: number): [number, number] => {
@@ -672,7 +944,22 @@ export async function buildAlong(
 
   const bins: AlongBin[] = profile.bins.map((b, i) => {
     const [lat, lon] = at(Math.min(profile.lengthM, (i + 0.5) * binM));
-    return { atM: i * binM, bumpiness: b.g, rides: b.n, lat, lon };
+    return {
+      atM: i * binM,
+      bumpiness: b.g,
+      rides: b.n,
+      lat,
+      lon,
+      ...(pair && b.by
+        ? {
+            byRoute: b.by.map((v, d) => ({
+              routeId: core.routeIds[d],
+              bumpiness: v.g,
+              rides: v.n,
+            })),
+          }
+        : {}),
+    };
   });
 
   // Which kinds get a strip and hotspots: hard brakes, close calls,
@@ -683,12 +970,20 @@ export async function buildAlong(
     ...summaries.filter((s) => !s.custom && (s.total > 0 || s.key === 'hard-brake' || s.key === 'close-call')),
     ...customs,
   ];
+  const shownKeys = new Set(shown.map((s) => s.key));
 
   type Placed = { m: number; lat: number; lon: number; rideId: string };
   const placed = new Map<string, Placed[]>();
+  const off = new Map<string, number>(); // "key|routeId" -> events off the line
   for (const e of core.rawEvents) {
     const m = index.nearest(e.lat, e.lon, EVENT_SNAP_M);
-    if (m === null) continue;
+    if (m === null) {
+      if (pair && shownKeys.has(e.key)) {
+        const k = `${e.key}|${routeOf.get(e.rideId) ?? ''}`;
+        off.set(k, (off.get(k) ?? 0) + 1);
+      }
+      continue;
+    }
     const list = placed.get(e.key);
     const p = { m, lat: e.lat, lon: e.lon, rideId: e.rideId };
     if (list) list.push(p);
@@ -742,6 +1037,18 @@ export async function buildAlong(
         rides: best.rides,
         events: group.length,
         ridesCounted: s.ridesCounted,
+        ...(pair
+          ? {
+              byRoute: core.routeIds.map((routeId) => {
+                const own = group.filter((p) => routeOf.get(p.rideId) === routeId);
+                return {
+                  routeId,
+                  rides: new Set(own.map((p) => p.rideId)).size,
+                  events: own.length,
+                };
+              }),
+            }
+          : {}),
       });
       rest = [...rest.slice(0, best.from), ...rest.slice(best.to)];
     }
@@ -754,15 +1061,35 @@ export async function buildAlong(
     bins,
     events,
     hotspots,
+    ...(pair
+      ? {
+          axisRouteId: core.routeIds[0],
+          unplaced: shown.flatMap((s) =>
+            core.routeIds
+              .map((routeId) => ({ key: s.key, routeId, events: off.get(`${s.key}|${routeId}`) ?? 0 }))
+              .filter((u) => u.events > 0),
+          ),
+        }
+      : {}),
   };
 }
 
-/** Everything, for the API. Null when the route isn't the user's. */
+/** Everything for one route, for the API. Null when it isn't the user's. */
 export async function computeRouteStats(
   userId: string,
   routeId: string,
 ): Promise<RouteStats | null> {
   const core = await loadRouteCore(userId, routeId);
+  if (!core) return null;
+  return { ...core.stats, along: await buildAlong(userId, core) };
+}
+
+/** Everything for a pair, for the API. Null when the route isn't paired. */
+export async function computePairStats(
+  userId: string,
+  routeId: string,
+): Promise<RouteStats | null> {
+  const core = await loadPairCore(userId, routeId);
   if (!core) return null;
   return { ...core.stats, along: await buildAlong(userId, core) };
 }

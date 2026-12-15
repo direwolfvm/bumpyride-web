@@ -44,7 +44,14 @@ export const routeSchema = z.looseObject({
   // fractional seconds, so re-formatting it could break the app's read.
   createdAt: z.string().datetime({ offset: true }),
   rideIDs: z.array(z.string().uuid()).max(MAX_RIDES_PER_ROUTE),
-  reference: referenceSchema,
+  // Optional: a route made from a ride too short to have a path (under
+  // 800 m or 20 fixes) is saved without one. Requiring it refused that
+  // rider's whole routes file, so none of their routes synced. Nothing
+  // on the server reads it.
+  reference: referenceSchema.nullish(),
+  // The same trip the other way (iOS 2.4 T4, ROUTE_PAIRS_WEB_HANDOFF.md).
+  // Each route of a pair names the other; routeSetProblems checks that.
+  pairedRouteID: z.string().uuid().nullish(),
 });
 
 export const routesSchema = z.array(routeSchema).max(MAX_ROUTES);
@@ -52,14 +59,34 @@ export const routesSchema = z.array(routeSchema).max(MAX_ROUTES);
 export type RouteDoc = z.infer<typeof routeSchema>;
 
 /**
- * Rules the schema can't express: route ids unique, and every ride on at
- * most one route (ids compared case-insensitively — iOS sends uppercase).
- * Returns human-readable problems; empty means valid.
+ * Rules the schema can't express: route ids unique, every ride on at
+ * most one route, and every pair link mutual (ids compared
+ * case-insensitively — iOS sends uppercase). Returns human-readable
+ * problems; empty means valid.
+ *
+ * A pair is two routes that each name the other. Whether they really
+ * run opposite ways is the app's judgment; only the link is checked.
  */
 export function routeSetProblems(routes: readonly RouteDoc[]): string[] {
   const problems: string[] = [];
   const routeIds = new Set<string>();
   const rideOwner = new Map<string, string>();
+  const partnerOf = new Map<string, string>();
+  for (const r of routes) {
+    if (r.pairedRouteID) partnerOf.set(r.id.toLowerCase(), r.pairedRouteID.toLowerCase());
+  }
+  for (const r of routes) {
+    if (!r.pairedRouteID) continue;
+    const me = r.id.toLowerCase();
+    const partner = r.pairedRouteID.toLowerCase();
+    if (partner === me) {
+      problems.push(`route ${r.id} is paired with itself`);
+    } else if (!routes.some((x) => x.id.toLowerCase() === partner)) {
+      problems.push(`route ${r.id} is paired with ${r.pairedRouteID}, which is not in this file`);
+    } else if (partnerOf.get(partner) !== me) {
+      problems.push(`route ${r.id} is paired with ${r.pairedRouteID}, which does not name it back`);
+    }
+  }
   for (const r of routes) {
     const rid = r.id.toLowerCase();
     if (routeIds.has(rid)) problems.push(`route ${r.id} appears more than once`);
@@ -164,11 +191,17 @@ export async function replaceRoutes(
         );
       }
     }
-    // Drop cached profiles of routes that no longer exist.
+    // Drop cached profiles of routes that no longer exist, and pair
+    // profiles of routes that are no longer paired.
     await client.query(
       `DELETE FROM route_profile_cache
         WHERE user_id = $1 AND NOT (route_id = ANY($2::uuid[]))`,
       [userId, routes.map((r) => r.id)],
+    );
+    await client.query(
+      `DELETE FROM route_pair_profile_cache
+        WHERE user_id = $1 AND NOT (route_id = ANY($2::uuid[]))`,
+      [userId, routes.filter((r) => r.pairedRouteID).map((r) => r.id)],
     );
     const next = await client.query<{ version: string }>(
       `UPDATE route_sets SET version = version + 1, updated_at = now()
@@ -199,8 +232,9 @@ async function deleteRoutesIn(client: PoolClient, userId: string): Promise<void>
 export async function clearUserRoutes(client: PoolClient, userId: string): Promise<void> {
   await deleteRoutesIn(client, userId);
   await client.query('DELETE FROM route_sets WHERE user_id = $1', [userId]);
-  // The cached profile holds the route's track.
+  // The cached profiles hold the route's track.
   await client.query('DELETE FROM route_profile_cache WHERE user_id = $1', [userId]);
+  await client.query('DELETE FROM route_pair_profile_cache WHERE user_id = $1', [userId]);
 }
 
 /** Parse an If-Match / If-None-Match value into a version, if it is one. */

@@ -2,7 +2,8 @@ import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { auth } from '@/auth';
 import { formatDateTime, formatDistance, formatDuration } from '@/lib/formatters';
-import { countRidesOffRoute, listRoutes } from '@/lib/route-views';
+import { pairOrder } from '@/lib/route-stats';
+import { countRidesOffRoute, listRoutes, type RouteSummary } from '@/lib/route-views';
 import { RidesTabs } from '../rides/RidesTabs';
 
 export const dynamic = 'force-dynamic';
@@ -18,6 +19,27 @@ export default async function RoutesPage() {
     listRoutes(userId),
     countRidesOffRoute(userId),
   ]);
+
+  // A pair (the same trip in both directions) is one row, older route
+  // first, with both routes' rides counted together. A link only one
+  // route holds is not a pair.
+  const byId = new Map(routes.map((r) => [r.id, r]));
+  const used = new Set<string>();
+  const rows: Array<{ key: string; href: string; members: RouteSummary[] }> = [];
+  for (const r of routes) {
+    if (used.has(r.id)) continue;
+    const partner = r.pairedRouteId ? byId.get(r.pairedRouteId) : undefined;
+    if (partner && partner.id !== r.id && partner.pairedRouteId === r.id && !used.has(partner.id)) {
+      const members = pairOrder(r, partner);
+      used.add(r.id).add(partner.id);
+      rows.push({ key: members[0].id, href: `/routes/${members[0].id}?view=both`, members });
+    } else {
+      used.add(r.id);
+      rows.push({ key: r.id, href: `/routes/${r.id}`, members: [r] });
+    }
+  }
+  const listed = (m: RouteSummary[]) => m.reduce((s, x) => s + x.listed, 0);
+  rows.sort((a, b) => listed(b.members) - listed(a.members));
 
   return (
     <div className="mx-auto max-w-5xl">
@@ -36,22 +58,47 @@ export default async function RoutesPage() {
         </div>
       ) : (
         <ul className="mt-6 overflow-hidden rounded-lg border border-border bg-surface">
-          {routes.map((r) => (
-            <li key={r.id} className="border-t border-border first:border-t-0">
-              <Link
-                href={`/routes/${r.id}`}
-                className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 px-4 py-3 hover:bg-surface-2/60"
-              >
-                <span className="font-medium text-accent">{r.name}</span>
-                <span className="text-sm tabular-nums text-text-muted">
-                  {r.listed} ride{r.listed === 1 ? '' : 's'}
-                  {r.avgDistanceM !== null && ` · ${formatDistance(r.avgDistanceM)}`}
-                  {r.avgDurationSec !== null && ` · ${formatDuration(r.avgDurationSec)} typical`}
-                  {r.lastRiddenAt && ` · last ${formatDateTime(r.lastRiddenAt)}`}
-                </span>
-              </Link>
-            </li>
-          ))}
+          {rows.map(({ key, href, members }) => {
+            const n = listed(members);
+            const last = members
+              .map((m) => m.lastRiddenAt)
+              .filter((d): d is Date => d !== null)
+              .sort((a, b) => b.getTime() - a.getTime())[0];
+            const only = members.length === 1 ? members[0] : null;
+            return (
+              <li key={key} className="border-t border-border first:border-t-0">
+                <Link
+                  href={href}
+                  className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 px-4 py-3 hover:bg-surface-2/60"
+                >
+                  <span className="font-medium text-accent">
+                    {members.map((m, i) => (
+                      <span key={m.id}>
+                        {i > 0 && (
+                          <span className="mx-1.5 text-text-muted" aria-label="and back:">
+                            ⇄
+                          </span>
+                        )}
+                        {m.name}
+                      </span>
+                    ))}
+                  </span>
+                  <span className="text-sm tabular-nums text-text-muted">
+                    {n} ride{n === 1 ? '' : 's'}
+                    {only ? (
+                      <>
+                        {only.avgDistanceM !== null && ` · ${formatDistance(only.avgDistanceM)}`}
+                        {only.avgDurationSec !== null && ` · ${formatDuration(only.avgDurationSec)} typical`}
+                      </>
+                    ) : (
+                      ' · both directions'
+                    )}
+                    {last && ` · last ${formatDateTime(last)}`}
+                  </span>
+                </Link>
+              </li>
+            );
+          })}
           <li className="border-t border-border">
             <Link
               href="/rides?route=none"

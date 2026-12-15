@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RouteAlong } from '@/lib/route-stats';
-import { eventColor, miles, rideWord } from './event-style';
+import { eventColor, inSentence, miles, rideWord } from './event-style';
 
 // Bumpiness and events along the route, on one shared axis of miles
 // from the start. The bumpiness panel and each event strip have their
@@ -28,10 +28,13 @@ export function AlongChart({
   along,
   active,
   onActive,
+  directionNames,
 }: {
   along: RouteAlong;
   active: number | null;
   onActive: (bin: number | null) => void;
+  // Pair only: route id -> short name, for each direction's own value.
+  directionNames?: Record<string, string>;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(720);
@@ -170,7 +173,10 @@ export function AlongChart({
             Bumpiness
             <tspan className="fill-text-dim">
               {' '}
-              · {width < 520 ? '' : 'average of your '}latest {rideWord(along.sampleRides)}, in g
+              ·{' '}
+              {directionNames
+                ? `${width < 520 ? '' : 'average of '}both directions' latest rides, in g`
+                : `${width < 520 ? '' : 'average of your '}latest ${rideWord(along.sampleRides)}, in g`}
             </tspan>
           </text>
           {[0, yMax / 2, yMax].map((g) => (
@@ -246,7 +252,7 @@ export function AlongChart({
           <div
             className="pointer-events-none absolute z-10 min-w-40 rounded-md border border-border-strong bg-surface-2 px-3 py-2 text-xs shadow-lg"
             style={{
-              top: tipY === null ? BUMP_TOP : Math.max(0, Math.min(height - 110, tipY - 24)),
+              top: tipY === null ? BUMP_TOP : Math.max(0, Math.min(height - 150, tipY - 24)),
               ...(tipLeft ? { right: width - center(a) + 12 } : { left: center(a) + 12 }),
             }}
           >
@@ -257,13 +263,22 @@ export function AlongChart({
               </span>{' '}
               bumpiness
             </div>
+            {directionNames &&
+              bins[a].byRoute?.map((d) => (
+                <div key={d.routeId} className="pl-2 text-text-dim">
+                  <span className="tabular-nums text-text-muted">
+                    {d.bumpiness === null ? '—' : `${d.bumpiness.toFixed(2)} g`}
+                  </span>{' '}
+                  {directionNames[d.routeId] ?? ''}
+                </div>
+              ))}
             {strips.map((s) =>
               s.ridesPerBin[a] > 0 ? (
                 <div key={s.key} className="mt-0.5 flex items-center gap-1.5 text-text-muted">
                   <span className="inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: eventColor(s.key) }} />
                   <span>
                     <span className="font-medium tabular-nums text-text">{rideWord(s.ridesPerBin[a])}</span>{' '}
-                    with {s.label.toLowerCase()}
+                    with {inSentence(s.key, s.label)}
                   </span>
                 </div>
               ) : null,

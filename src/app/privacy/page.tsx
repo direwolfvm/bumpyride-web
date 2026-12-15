@@ -5,7 +5,7 @@ import Link from 'next/link';
 // time we rebuild the site; update it explicitly when the policy itself
 // changes. Apple's App Review will check this against the policy's
 // actual content.
-const EFFECTIVE_DATE = 'December 3, 2026';
+const EFFECTIVE_DATE = 'December 14, 2026';
 
 export const metadata: Metadata = {
   title: 'Privacy policy',
@@ -119,6 +119,16 @@ export default function PrivacyPage() {
           save them, the ride&apos;s weather readings come too; we use
           them only to award weather achievements, and they never appear
           on the public map.
+        </li>
+        <li>
+          <strong>Your routes</strong> (app versions with routes) — each
+          route&apos;s name, which of your rides are on it, and a summary
+          of its path: where it starts and ends, and the 150 m squares it
+          passes through. Because a route&apos;s ends are usually places
+          like home and work, routes are private to your account: they
+          never appear on the public map or to anyone else, and they are
+          deleted when you clear your data or delete your account, even
+          if you choose to leave your rides on the public map.
         </li>
         <li>
           <strong>Your pocket-mode calibration</strong> — a single per-user

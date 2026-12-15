@@ -1,10 +1,11 @@
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
-import { count, desc, eq } from 'drizzle-orm';
+import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { auth } from '@/auth';
 import { db } from '@/db';
 import { rides } from '@/db/schema';
 import { formatDateTime, formatDistance, formatDuration } from '@/lib/formatters';
+import { RidesTabs } from './RidesTabs';
 
 export const dynamic = 'force-dynamic';
 
@@ -13,7 +14,7 @@ const PAGE_SIZE = 25;
 export default async function RidesListPage({
   searchParams,
 }: {
-  searchParams: Promise<{ page?: string }>;
+  searchParams: Promise<{ page?: string; route?: string }>;
 }) {
   const session = await auth();
   if (!session?.user?.id) redirect('/login');
@@ -23,6 +24,17 @@ export default async function RidesListPage({
   const offset = (page - 1) * PAGE_SIZE;
 
   const userId = session.user.id;
+  // ?route=none: rides on no route (linked from /routes).
+  const offRoute = params.route === 'none';
+  const where = offRoute
+    ? and(
+        eq(rides.userId, userId),
+        sql`NOT EXISTS (SELECT 1 FROM route_rides rr
+                         WHERE rr.user_id = ${rides.userId}
+                           AND rr.ride_uuid = ${rides.rideUuid})`,
+      )
+    : eq(rides.userId, userId);
+  const qs = offRoute ? '&route=none' : '';
   const [rows, totalRows] = await Promise.all([
     db
       .select({
@@ -37,11 +49,11 @@ export default async function RidesListPage({
         pocketMode: rides.pocketMode,
       })
       .from(rides)
-      .where(eq(rides.userId, userId))
+      .where(where)
       .orderBy(desc(rides.startedAt))
       .limit(PAGE_SIZE)
       .offset(offset),
-    db.select({ n: count() }).from(rides).where(eq(rides.userId, userId)),
+    db.select({ n: count() }).from(rides).where(where),
   ]);
 
   const total = totalRows[0]?.n ?? 0;
@@ -55,10 +67,14 @@ export default async function RidesListPage({
         </h1>
         <span className="text-sm text-text-muted">
           {total === 0 ? '' : `${total} ride${total === 1 ? '' : 's'}`}
+          {offRoute && ' not on a route'}
         </span>
       </div>
+      <RidesTabs active={offRoute ? 'routes' : 'all'} />
 
-      {total === 0 ? (
+      {total === 0 && offRoute ? (
+        <p className="mt-6 text-text-muted">Every ride is on a route.</p>
+      ) : total === 0 ? (
         <EmptyState />
       ) : (
         <div className="mt-6 overflow-hidden rounded-lg border border-border bg-surface">
@@ -124,7 +140,7 @@ export default async function RidesListPage({
         <nav className="mt-4 flex items-center gap-4 text-sm">
           {page > 1 ? (
             <Link
-              href={`/rides?page=${page - 1}`}
+              href={`/rides?page=${page - 1}${qs}`}
               className="text-accent hover:underline"
             >
               ← Prev
@@ -137,7 +153,7 @@ export default async function RidesListPage({
           </span>
           {page < totalPages ? (
             <Link
-              href={`/rides?page=${page + 1}`}
+              href={`/rides?page=${page + 1}${qs}`}
               className="text-accent hover:underline"
             >
               Next →

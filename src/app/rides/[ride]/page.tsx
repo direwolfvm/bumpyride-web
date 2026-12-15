@@ -24,6 +24,7 @@ import { OtherEventsSection } from './OtherEventsSection';
 import { RouteMap } from './RouteMap';
 import { BumpinessChart } from './BumpinessChart';
 import { RenameForm } from './RenameForm';
+import { routeOfRide } from '@/lib/route-views';
 import { RideEditor } from './RideEditor';
 
 const G_MPS2 = 9.80665;
@@ -58,6 +59,7 @@ export default async function RideDetailPage({
     reportAgg,
     prevRide,
     nextRide,
+    route,
   ] = await Promise.all([
     db
       .select({
@@ -167,6 +169,7 @@ export default async function RideDetailPage({
       )
       .orderBy(desc(rides.startedAt))
       .limit(1),
+    routeOfRide(session.user.id, rideUuid),
   ]);
   const prev = prevRide[0];
   const next = nextRide[0];
@@ -259,6 +262,14 @@ export default async function RideDetailPage({
           Export ride (JSON)
         </a>
       </div>
+      {route && (
+        <p className="mt-2 text-sm text-text-muted">
+          On route{' '}
+          <Link href={`/routes/${route.id}`} className="text-accent hover:underline">
+            {route.name}
+          </Link>
+        </p>
+      )}
 
       <dl className="mt-6 grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-3 lg:grid-cols-4">
         <Stat label="Started" value={formatDateTime(ride.startedAt)} />
